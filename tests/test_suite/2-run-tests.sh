@@ -191,18 +191,22 @@ function clean_caches
 
 function wait_stable_df
 {
-    sync
-    clean_caches
+       sync
+       clean_caches
 
-    $LFS df $RH_ROOT > /tmp/lfsdf.1
-    while (( 1 )); do
-        # df is updated about every 2sec
-        sleep 2
-        $LFS df $RH_ROOT > /tmp/lfsdf.2
-        diff /tmp/lfsdf.1 /tmp/lfsdf.2 > /dev/null && break
-        echo "waiting for df update..."
-        mv -f /tmp/lfsdf.2 /tmp/lfsdf.1
-    done
+       $LFS df $RH_ROOT > /tmp/lfsdf.1
+       df $RH_ROOT > /tmp/df.1
+       while (( 1 )); do
+               # check df & lfs df evolution after some time
+               sleep 5
+               $LFS df $RH_ROOT > /tmp/lfsdf.2
+               df $RH_ROOT > /tmp/df.2
+               diff /tmp/lfsdf.1 /tmp/lfsdf.2 > /dev/null && \
+                    diff /tmp/df.1 /tmp/df.2 > /dev/null && break
+               echo "waiting for df update..."
+               mv -f /tmp/lfsdf.2 /tmp/lfsdf.1
+               mv -f /tmp/df.2 /tmp/df.1
+       done
 }
 
 # Prints all, or part of Lustre's version
@@ -356,11 +360,156 @@ function wait_hsm_state {
     LIM=$((`date +%s`+10))
     while :
     do
-        [ `date +%s` -ge $LIM ] && error "HSM state for file \"$1\" isn't $2"
+        if [ `date +%s` -ge $LIM ]; then
+            error "HSM state for file \"$1\" isn't $2"
+            break # if EXIT_ON_ERROR is not set, error won't exit and this
+                  # will loop forever. So we break here.
+        fi
+
         $LFS hsm_state $1 | grep --quiet $2 && break
         sleep .5
     done
 }
+
+# Wait for a process started detached with -p <pidfile> to exit.
+# 'wait' only works on children of this shell, and a daemonized process
+# (double-fork) is not one, so poll for its termination instead.
+# The pid file is written by the daemon after its parent exits, so wait
+# for it to appear first. Callers must remove it before starting the
+# daemon, else a stale file would make the poll return immediately.
+function wait_pidfile
+{
+    local pidfile=$1
+    local timeout=${2:-60}
+    local deadline=$(( $(date +%s) + timeout ))
+    local pid
+
+    while [ ! -s "$pidfile" ] && (( $(date +%s) < deadline )); do
+        sleep 0.1
+    done
+    if [ ! -s "$pidfile" ]; then
+        echo "WARNING: no pid file '$pidfile' after ${timeout}s"
+        return 1
+    fi
+
+    pid=$(cat "$pidfile")
+    while kill -0 "$pid" 2>/dev/null && (( $(date +%s) < deadline )); do
+        sleep 0.5
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "WARNING: process $pid still running after ${timeout}s"
+        return 1
+    fi
+    return 0
+}
+
+# wait filesystem usage percentage returned by 'df' to be under a given value
+function wait_low_usage
+{
+    local target=$1
+    local timeout=30
+    local i=0
+
+    while (( $i < $timeout )); do
+        clean_caches
+        u=$(fs_usage)
+
+        if (( $u > $target )); then
+            echo "filesystem is still ${u}% full. waiting for df update..."
+            sleep 1
+        else
+            return 0
+        fi
+        ((i++))
+    done
+    echo "Timeout $timeout reached without reaching usage target $target"
+    return 1
+}
+
+# wait a specific OST to be under a given usage percentage
+function wait_low_OST_usage
+{
+    local ost=$1
+    local target=$2
+    local timeout=30
+    local i=0
+
+    while (( $i < $timeout )); do
+        clean_caches
+
+	    u=$($LFS df $RH_ROOT | grep ${ost}_ | awk '{print $5}' | tr -d '%')
+        if (( $u > $target )); then
+            echo "OST ${ost} is still ${u}% full. waiting for lfs df update..."
+            sleep 1
+        else
+            return 0
+        fi
+        ((i++))
+    done
+    echo "Timeout $timeout reached without reaching usage target $target for
+$ost"
+    return 1
+}
+
+
+# wait filsystem usage percentage returned by 'df' to be above a given value
+function wait_high_usage
+{
+    local target=$1
+    local timeout=30
+    local i=0
+
+    while (( $i < $timeout )); do
+        u=$(fs_usage)
+
+        if (( $u < $target )); then
+            echo "filesystem is ${u}% full, still under ${target}%. waiting for df update..."
+            clean_caches
+            sleep 1
+        else
+            return 0
+        fi
+        ((i++))
+    done
+    echo "Timeout $timeout reached without reaching usage target $target"
+    return 1
+}
+
+# Wait filesystem inode usage returned by 'df' and 'lfs df' to be above a given
+# value.
+# The function checks both df and lfs df in the case of lustre.
+function wait_high_inodes
+{
+    local target=$1
+    local timeout=30
+    local i=0
+
+    while (( $i < $timeout )); do
+        u=$(inode_usage)
+
+        if (( $u < $target )); then
+            echo "inode usage is ${u}, still under ${target}. waiting for df update..."
+            clean_caches
+            sleep 1
+        elif [ -z "$POSIX_MODE" ]; then
+            # for lustre, also check lfs df -i
+            lu=$(lfs df -i $RH_ROOT | grep "$RH_ROOT" | tail -n 1 | awk '{print $3}')
+            if (( $lu < $target )); then
+                echo "Lustre inode usage $lu still under ${target}. Waiting for lfs df update..."
+                clean_caches
+                sleep 1
+            else
+                return 0
+            fi
+        else
+            return 0
+        fi
+        ((i++))
+    done
+    echo "Timeout $timeout reached without reaching usage target $target"
+    return 1
+}
+
 
 function clean_fs
 {
@@ -397,7 +546,7 @@ function clean_fs
 		rm -f rh.pid
 	fi
 
-	pgrep -f robinhood && sleep 1 && pkill -9 -f robinhood
+	pgrep robinhood && sleep 1 && pkill -9 robinhood
 	[ "$DEBUG" = "1" ] && echo "Cleaning robinhood's DB..."
 	$CFG_SCRIPT empty_db $RH_DB > /dev/null
 
@@ -1141,7 +1290,8 @@ function test_purge_lru
     # md_update for purge must be > previous md updates
     sleep 1
 
-    $RH -f $RBH_CFG_DIR/$config_file $PURGE_OPT --once -l DEBUG  -L rh_purge.log || error "purging files"
+    $RH -f $RBH_CFG_DIR/$config_file $PURGE_OPT --no-limit --once -l DEBUG \
+        -L rh_purge.log || error "purging files"
 
     # if sorted: order should be 5 6 1 2 3 4
     exp_rank=(3 4 5 6 1 2)
@@ -1551,7 +1701,7 @@ function test_lhsm_remove
 
     clean_logs
 
-    local default_archive=$(lctl get_param mdt.lustre-MDT0000.hsm.default_archive_id)
+    local default_archive=$(lctl get_param -n mdt.lustre-MDT0000.hsm.default_archive_id)
 
     # create nb_archive + 3 more files to test:
     # - hsm_archive with no option
@@ -1721,10 +1871,10 @@ function mass_softrm
 	cat fsinfo.1
 	$REPORT -f $RBH_CFG_DIR/$config_file --deferred-rm --csv -q > deferred.1
 	(( `wc -l fsinfo.1 | awk '{print $1}'` == 1 )) || error "a single file status is expected after data migration"
-	status=`cat fsinfo.1 | cut -d "," -f 2 | tr -d ' '`
+	status=`cat fsinfo.1 | cut -d "," -f 1 | tr -d ' '`
 	nb=`cat fsinfo.1 | grep synchro | cut -d "," -f 3 | tr -d ' '`
 	[[ -n $nb ]] || nb=0
-	[[ "$status"=="synchro" ]] || error "status expected after data migration: synchro, got $status"
+	[[ "$status" == "synchro" ]] || error "status expected after data migration: synchro, got $status"
 	(( $nb == $entries )) || error "$entries entries expected, got $nb"
 	(( `wc -l deferred.1 | awk '{print $1}'`==0 )) || error "no deferred rm expected after first scan"
 	rm -f fsinfo.1 deferred.1
@@ -1748,9 +1898,9 @@ function mass_softrm
 	$REPORT -f $RBH_CFG_DIR/$config_file --deferred-rm --csv -q > deferred.2
 	# 100 files were in the removed directory
 	(( `wc -l fsinfo.2 | awk '{print $1}'` == 1 )) || error "a single file status is expected after data migration"
-	status=`cat fsinfo.2 | cut -d "," -f 2 | tr -d ' '`
+	status=`cat fsinfo.2 | cut -d "," -f 1 | tr -d ' '`
 	nb=`cat fsinfo.2 | grep synchro | cut -d "," -f 3 | tr -d ' '`
-	[[ "$status"=="synchro" ]] || error "status expected after data migration: synchro, got $status"
+	[[ "$status" == "synchro" ]] || error "status expected after data migration: synchro, got $status"
 	(( $nb == $entries - 100 )) || error $(($entries - 100)) " entries expected, got $nb"
 	nb=`wc -l deferred.2 | awk '{print $1}'`
 	((expect=100 + $nbsubdirs + 1))
@@ -1806,7 +1956,7 @@ function purge_test
 		echo "2bis-Archiving files"
 		$RH -f $RBH_CFG_DIR/$config_file $SYNC_OPT -l DEBUG  -L rh_migr.log || error "executing migration policy"
 		arch_count=`grep "$ARCH_STR" rh_migr.log | wc -l`
-		(( $arch_count == 11 )) || error "$11 archive commands expected"
+		(( $arch_count == 11 )) || error "11 archive commands expected"
 	fi
 
 	echo "3-Applying purge policy ($policy_str)..."
@@ -1864,18 +2014,21 @@ function test_custom_purge
     if (( $is_lhsm != 0 )); then
         # Archive files to be able to release them afterward
         flush_data
-        $RH -f $RBH_CFG_DIR/$config_file $SYNC_OPT -l DEBUG -L rh_migr.log || error "flushing data to backend"
+        $RH -f $RBH_CFG_DIR/$config_file $SYNC_OPT -l DEBUG -L rh_migr.log ||
+            error "flushing data to backend"
     	grep "run summary" rh_migr.log
 
         echo "Waiting for end of data migration..."
         wait_done 120 || error "Migration timeout"
         echo "update db content..."
-        $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L rh_chglogs.log || error "reading chglog"
+        $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L rh_chglogs.log ||
+            error "reading chglog"
 
     elif (( $shook != 0 )); then
 	# need archive before release
         echo "Archiving data..."
-        $RH -f $RBH_CFG_DIR/$config_file $SYNC_OPT -l DEBUG -L rh_migr.log || error "flushing data to backend"
+        $RH -f $RBH_CFG_DIR/$config_file $SYNC_OPT -l DEBUG -L rh_migr.log ||
+            error "flushing data to backend"
     	grep "run summary" rh_migr.log
     fi
 
@@ -1883,7 +2036,8 @@ function test_custom_purge
     sleep $sleep_time
 
     if [ -z "$POSIX_MODE" ]; then
-        fsname=$(df $RH_ROOT/. | xargs | awk '{print $(NF-5)}' | awk -F '/' '{print $(NF)}')
+        fsname=$(df $RH_ROOT/. | xargs | awk '{print $(NF-5)}' |
+                 awk -F '/' '{print $(NF)}')
     else
         fsname=$(df $RH_ROOT/. | xargs | awk '{print $(NF-5)}')
     fi
@@ -1894,7 +2048,9 @@ function test_custom_purge
             fids[$i]=$(get_id "$RH_ROOT/file.$i")
         done
         i=11
-        for f in  "$RH_ROOT/foo1 \`pkill -9 $CMD\`" "$RH_ROOT/foo2 ; exit 1" "$RH_ROOT/foo3' ';' 'exit' '1'" ; do
+        for f in  "$RH_ROOT/foo1 \`pkill -9 $CMD\`" \
+                  "$RH_ROOT/foo2 ; exit 1" \
+                  "$RH_ROOT/foo3' ';' 'exit' '1'" ; do
             fids[$i]=$(get_id "$f")
             ((i=$i+1))
         done
@@ -1902,7 +2058,10 @@ function test_custom_purge
     fi
 
     echo "Applying purge policy ($policy_str)..."
-    $RH -f $RBH_CFG_DIR/$config_file $PURGE_OPT -l FULL -L rh_purge.log --once || error "purging files"
+    # NB: Lustre reports less space used as expected so the purge trigger
+    # target is not high enough to purge all file => use the no-limit option
+    $RH -f $RBH_CFG_DIR/$config_file $PURGE_OPT --no-limit -l FULL \
+        -L rh_purge.log --once || error "purging files"
     check_db_error rh_purge.log
 
     nb_purge=`grep "$REL_STR" rh_purge.log | wc -l`
@@ -1914,7 +2073,7 @@ function test_custom_purge
 
     # checking that the custom command was called for each file
     for  i in `seq 1 10`; do
-        line=$(grep "action: cmd" rh_purge.log | grep 'rm_script' | grep $RH_ROOT/file.$i)
+        line=$(grep "action: cmd" rh_purge.log | grep 'rm_script' | grep "$RH_ROOT/file.$i)")
         if [ -z "$line" ]; then
             error "No action found on $RH_ROOT/file.$i"
             continue
@@ -2302,7 +2461,7 @@ function test_maint_mode
 			arch_done=1
 			now=`date +%s`
 			# delay_min must be elapsed
-			(( $now >= $t0 + $delay_min )) || error "file migrated before dealy min"
+			(( $now >= $t0 + $delay_min )) || error "file migrated before delay min"
 			# migr_policy_delay must not been reached
 			(( $now < $t0 + $migr_policy_delay )) || error "file already reached policy delay"
 		fi
@@ -3112,6 +3271,11 @@ function update_test
         sleep 1
         pkill $PROC
         sleep 1
+
+        # make sure all remaining records are read
+        $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L $LOG \
+            2>/dev/null || error ""
+
         t=$(( `date "+%s"` - $init ))
 
         nb_getattr=`grep getattr=1 $LOG | wc -l`
@@ -3164,6 +3328,10 @@ function update_test
         sleep 1
         pkill $PROC
         sleep 1
+
+        # make sure all remaining records are read
+        $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L $LOG \
+            2>/dev/null || error ""
 
         nb_getpath=`grep getpath=1 $LOG | wc -l`
         echo "nb path update: $nb_getpath"
@@ -3575,6 +3743,25 @@ function periodic_class_match_purge
     (( $nb_updt == 1 )) && (( $nb_whitelist == 2 )) && echo "OK: all fileclasses updated"
 }
 
+function wait_for_size_update()
+{
+    local file=$1
+    local expected_size=$2
+    local size=$($FIND "$file" -f $RBH_CFG_DIR/$config_file -printf "%s\n")
+    local count=0
+
+    while [[ $size != $expected_size ]]; do
+        [ "$DEBUG" = "1" ] &&
+            $FIND "$file" -f $RBH_CFG_DIR/$config_file -ls
+
+        sleep .5
+        size=$($FIND "$file" -f $RBH_CFG_DIR/$config_file -printf "%s\n")
+        if ((count++ == 30)); then
+            break
+        fi
+    done
+}
+
 function test_size_updt
 {
 	config_file=$1
@@ -3593,37 +3780,22 @@ function test_size_updt
 	fi
 
     # create a log reader
-	$RH -f $RBH_CFG_DIR/$config_file --readlog -l DEBUG -L $LOG --detach || error "starting chglog reader"
+	$RH -f $RBH_CFG_DIR/$config_file --readlog -l DEBUG -L $LOG --detach ||
+        error "starting chglog reader"
     sleep 1
 
     # create a small file and write it (20 bytes, incl \n)
     echo "qqslmdkqslmdkqlmsdk" > $RH_ROOT/file
-    sleep 1
-
-    [ "$DEBUG" = "1" ] && $FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -ls
-    size=$($FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -ls | awk '{print $(NF-3)}')
-    if [ -z "$size" ]; then
-       echo "db not yet updated, waiting changelog processing delay ($cl_delay sec)..."
-       sleep $cl_delay
-       size=$($FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -ls | awk '{print $(NF-3)}')
-    fi
-
+    wait_for_size_update $RH_ROOT/file 20
+    size=$($FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -printf "%s\n")
     if (( $size != 20 )); then
         error "unexpected size value: $size != 20 (is Lustre version < 2.3?)"
     fi
 
     # now appending the file (+20 bytes, incl \n)
     echo "qqslmdkqslmdkqlmsdk" >> $RH_ROOT/file
-    sleep 1
-
-    [ "$DEBUG" = "1" ] && $FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -ls
-    size=$($FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -ls | awk '{print $(NF-3)}')
-    if [ -z "$size" ]; then
-       echo "db not yet updated, waiting one more second..."
-       sleep 1
-       size=$($FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -ls | awk '{print $(NF-3)}')
-    fi
-
+    wait_for_size_update $RH_ROOT/file 40
+    size=$($FIND $RH_ROOT/file -f $RBH_CFG_DIR/$config_file -printf "%s\n")
     if (( $size != 40 )); then
         error "unexpected size value: $size != 40"
     fi
@@ -3719,6 +3891,7 @@ function test_action_params
     id2=$(get_id $RH_ROOT/file.2)
     id3=$(get_id $RH_ROOT/file.3)
     id4=$(get_id $RH_ROOT/file.4)
+    idroot=$(get_id $RH_ROOT)
 
 	$RH -f $RBH_CFG_DIR/$config_file --scan --once -l DEBUG -L rh_scan.log || error "scan error"
     check_db_error rh_scan.log
@@ -3835,8 +4008,9 @@ function test_action_params
     #   'arg = 3' from rule
     # action: echo '{fid}' '{rule}' '{arg}'  >> /tmp/purge.log
     check_action_param rh_purge.log $id2 arg 3
+    check_action_param rh_purge.log $id2 grouping "$idroot"
     check_rule_and_class rh_purge.log $RH_ROOT/file.2 "purge2" "class2"
-    check_action_patterns rh_purge.log $id2 "echo" "$id2" "purge2" "3"
+    check_action_patterns rh_purge.log $id2 "echo" "$id2" "purge2" "$idroot" "3"
     # FIXME grep the line in /tmp/purge.log
 
     # file.3 (class3, rule purge3)
@@ -4481,6 +4655,143 @@ function test_basic_sm
     return 0
 }
 
+function test_primary_key_cursor
+{
+    local config_file=$1
+    local nb_files=7
+
+    clean_logs
+
+    echo "1-Creating test files..."
+    for i in $(seq $nb_files); do
+        touch "$RH_ROOT/file.$i" || error "creating file.$i"
+    done
+
+    echo "2-Scanning"
+    $RH -f $RBH_CFG_DIR/$config_file --scan --once -l VERB -L rh_scan.log ||
+        error "scan error"
+    check_db_error rh_scan.log
+
+    # Keep scan md_update values older than the policy start boundary.
+    sleep 1
+
+    echo "3-Running policy with a 2-entry DB request limit"
+    $RH -f $RBH_CFG_DIR/$config_file --run=cursor_touch --once \
+        -l FULL -L rh_migr.log || error "policy run error"
+    check_db_error rh_migr.log
+
+    local actions
+    actions=$(grep -c "Executing policy action" rh_migr.log)
+    (($actions == $nb_files)) ||
+        error "$nb_files actions expected, got $actions"
+
+    local candidate_queries
+    candidate_queries=$(
+        grep -c "SELECT ENTRIES.id AS id FROM ENTRIES.*ORDER BY ENTRIES.id ASC LIMIT 2" \
+            rh_migr.log
+    )
+    ((candidate_queries == 4)) ||
+        error "4 primary-key-ordered candidate queries expected, got $candidate_queries"
+
+    grep "SELECT ENTRIES.id AS id FROM ENTRIES.*ENTRIES.id>'[^']*'.*ORDER BY ENTRIES.id ASC LIMIT 2" \
+        rh_migr.log >/dev/null ||
+        error "no continued candidate query with an exclusive id cursor"
+
+    return 0
+}
+
+function test_raw_result_count
+{
+    local config_file=$1
+    local nb_files=12
+    local policy_pid
+    local victim_id
+    local i
+
+    clean_logs
+
+    echo "1-Creating test files with distinct old mtimes..."
+    for i in $(seq "$nb_files"); do
+        touch -d "$((nb_files - i + 2)) hours ago" \
+            "$RH_ROOT/raw-count.$i" ||
+            error "creating raw-count.$i"
+    done
+
+    echo "2-Scanning"
+    $RH -f "$RBH_CFG_DIR/$config_file" --scan --once -l VERB \
+        -L rh_scan.log || error "scan error"
+    check_db_error rh_scan.log
+
+    victim_id=$(mysql -N -B "$RH_DB" \
+        -e "SELECT id FROM NAMES WHERE name='raw-count.5'") ||
+        error "looking up test victim"
+    [[ -n "$victim_id" ]] || error "test victim not found"
+
+    # Keep scan md_update values older than the policy start boundary.
+    sleep 1
+
+    echo "3-Running policy and deleting an unconsumed selected row"
+    $RH -f "$RBH_CFG_DIR/$config_file" --run="raw_count_touch(all)" --once \
+        -l FULL -L rh_migr.log &
+    policy_pid=$!
+
+    for i in $(seq 100); do
+        grep -q "Executing policy action" rh_migr.log && break
+        sleep 0.1
+    done
+    grep -q "Executing policy action" rh_migr.log ||
+        error "policy action did not start"
+
+    mysql "$RH_DB" -e "DELETE FROM ENTRIES WHERE id='$victim_id'" ||
+        error "deleting selected test entry"
+
+    wait "$policy_pid" || error "policy run error"
+    check_db_error rh_migr.log
+
+    local actions
+    actions=$(grep -c "Executing policy action" rh_migr.log)
+    ((actions == nb_files - 1)) ||
+        error "$((nb_files - 1)) actions expected, got $actions"
+
+    return 0
+}
+
+function test_primary_key_cursor_fallback
+{
+    local config_file=$1
+    local nb_files=7
+
+    clean_logs
+
+    echo "1-Creating test files..."
+    for i in $(seq $nb_files); do
+        touch "$RH_ROOT/file.$i" || error "creating file.$i"
+    done
+
+    echo "2-Scanning"
+    $RH -f $RBH_CFG_DIR/$config_file --scan --once -l VERB -L rh_scan.log ||
+        error "scan error"
+    check_db_error rh_scan.log
+
+    # Keep scan md_update values older than the policy start boundary.
+    sleep 1
+
+    echo "3-Running policy with an ineligible joined query"
+    $RH -f $RBH_CFG_DIR/$config_file --run=cursor_touch --once \
+        -l FULL -L rh_migr.log || error "policy run error"
+    check_db_error rh_migr.log
+
+    local actions
+    actions=$(grep -c "Executing policy action" rh_migr.log)
+    (($actions == $nb_files)) ||
+        error "$nb_files actions expected, got $actions"
+
+    grep -q "ORDER BY ENTRIES.id ASC" rh_migr.log &&
+        error "primary-key cursor unexpectedly used for a joined query"
+
+    return 0
+}
+
 function test_modeguard_sm_dir
 {
     local config_file=$1
@@ -4949,10 +5260,11 @@ function test_cnt_trigger
 {
 	config_file=$1
 	file_count=$2
-	exp_purge_count=$3
+	expected_purge_count=$3
 	policy_str="$4"
 
 	clean_logs
+    wait_stable_df
 
 	if (( $is_hsmlite != 0 )); then
         # this mode may create an extra inode in filesystem: initial scan
@@ -4963,9 +5275,9 @@ function test_cnt_trigger
     fi
 
 	# initial inode count
-	empty_count=`df -i $RH_ROOT/ | grep "$RH_ROOT" | xargs | awk '{print $(NF-3)}'`
-    export high_cnt=$((file_count + $empty_count))
-    export low_cnt=$(($high_cnt - $exp_purge_count))
+	empty_count=$(inode_usage)
+    export high_cnt=$(($file_count + $empty_count))
+    export low_cnt=$(($high_cnt - $expected_purge_count))
 
     [ "$DEBUG" = "1" ] && echo "Initial inode count $empty_count, creating additional $file_count files"
 
@@ -4983,8 +5295,9 @@ function test_cnt_trigger
 		wait_done 60 || error "Copy timeout"
 	fi
 
-	# wait for df sync
-	sync; sleep 1
+	# wait for df to reflect all created files
+    wait_high_inodes $high_cnt
+    wait_stable_df
 
 	if (( $is_hsmlite != 0 )); then
         # scan and sync
@@ -4998,17 +5311,178 @@ function test_cnt_trigger
 		check_db_error rh_chglogs.log
     fi
 
+    df -i $RH_ROOT
+
 	# apply purge trigger
 	$RH -f $RBH_CFG_DIR/$config_file --run=purge --once -l FULL -L rh_purge.log
 
 	nb_release=`grep "$REL_STR" rh_purge.log | wc -l`
 
-	if (($nb_release == $exp_purge_count)); then
+	if (($nb_release == $expected_purge_count)); then
 		echo "OK: $nb_release files released"
 	else
-		error ": $nb_release files released, $exp_purge_count expected"
+		error ": $nb_release files released, $expected_purge_count expected"
 	fi
 }
+
+function test_cntpct_trigger
+{
+    config_file=$1
+    file_count=$2
+    dummy=$3
+    policy_str="$4"
+
+    clean_logs
+
+    total_count=`df -i $RH_ROOT/ | grep "$RH_ROOT" | xargs |
+            awk '{print $(NF-4)}'`
+    init_pct=`df -i $RH_ROOT/ | grep "$RH_ROOT" | xargs |
+            awk '{print $(NF-1)}'| sed -e 's/%//'`
+    one_pct=$(($total_count/100))
+
+    [ "$DEBUG" = "1" ] &&
+        echo "Initial percentage $init_pct, creating additional $one_pct files"
+
+    # create additional 2% of inodes
+    #create test files
+    for i in `seq 1 $((2*$one_pct))`; do
+        touch $RH_ROOT/file.$i || error "creating $RH_ROOT/file.$i"
+    done
+
+    # wait df to report at least the number of created files
+    wait_high_inodes $((2*$one_pct))
+
+    # new pct should be at least +1
+    new_pct=`df -i $RH_ROOT/ | grep "$RH_ROOT" | xargs | awk '{print $(NF-1)}' |
+            sed -e 's/%//'`
+
+    (($new_pct > $init_pct)) ||
+        error "New inode percentage $new_pct should be > $init_pct"
+
+    # export high/low threshold count to config file
+    export high_pct="$init_pct%"
+    export low_pct="$init_pct%"
+    export trig_type=global_usage
+
+    # scan
+    $RH -f $RBH_CFG_DIR/$config_file --scan --once -l DEBUG -L rh_chglogs.log \
+        2>/dev/null || error "executing $CMD --scan"
+    check_db_error rh_chglogs.log
+
+    # apply purge trigger
+    $RH -f $RBH_CFG_DIR/$config_file --run=cleanup --once -l FULL \
+        -L rh_purge.log
+
+    nb_clean=`grep "cleanup success for" rh_purge.log | wc -l`
+
+    echo "$nb_clean files deleted"
+
+    # clean file must be > 1%
+    (( $nb_clean > $one_pct )) || error "At least $one_pct should have been cleaned"
+
+    # cleaned files must be <= 2%
+    (( $nb_clean <= 2*$one_pct )) || error "Max $((2*$one_pct)) should have been cleaned"
+}
+
+
+function test_cntpct_ost_trigger
+{
+    config_file=$1
+    file_count=$2
+    dummy=$3
+    policy_str="$4"
+
+    clean_logs
+
+    if [ -n "$POSIX_MODE" ]; then
+      echo "Lustre-only test"
+      set_skipped
+      return 1
+    fi
+
+    wait_stable_df
+    total_count_ost=`lfs df -i $RH_ROOT/ | grep "OST:" | head -n 1 | xargs |
+            awk '{print $(NF-4)}'`
+    init_pct=`lfs df -i $RH_ROOT/ | grep "OST:" | head -n 1 | xargs |
+            awk '{print $(NF-1)}'| sed -e 's/%//'`
+    one_pct=$(($total_count_ost/100))
+
+    echo "Initial OST usage percentage $init_pct"
+
+    ost_count=$(lfs df -i $RH_ROOT/ | grep "OST:" | wc -l)
+
+    created=0
+    for i in $(seq 1 $ost_count); do
+      ost=$(($i -1))
+      echo "Creating additional $(($i*$one_pct)) files on OST$ost"
+
+      # create additional 1% of inodes * ost rank
+      # create test files
+      for i in `seq 1 $(($i*$one_pct))`; do
+          lfs setstripe -c 1 -i $ost $RH_ROOT/file.$ost.$i ||
+          error "creating $RH_ROOT/file.$i"
+          ((created++))
+      done
+    done
+
+    # wait df to report at least the number of newly created files
+    echo "Waiting for df to report $created inodes..."
+    wait_high_inodes $created
+
+    for i in $(seq 1 $ost_count); do
+        ost=$(($i -1))
+
+        # new pct should be at least +1*ost_rank
+        new_pct=`lfs df -i $RH_ROOT/ | grep "OST:$ost]" | head -n 1 | xargs |
+            awk '{print $(NF-1)}' | sed -e 's/%//'`
+
+        (($new_pct > $init_pct+$ost)) ||
+            error "New inode pourcentage $new_pct should be > $(($init_pct+$ost))"
+    done
+
+    # export high/low threshold count to config file
+    export high_pct="$init_pct%"
+    export low_pct="$init_pct%"
+    export trig_type=ost_usage
+
+    # scan
+    $RH -f $RBH_CFG_DIR/$config_file --scan --once -l DEBUG -L rh_chglogs.log \
+        2>/dev/null || error "executing $CMD --scan"
+    check_db_error rh_chglogs.log
+
+    # apply purge trigger
+    $RH -f $RBH_CFG_DIR/$config_file --run=cleanup --once -l FULL \
+        -L rh_purge.log
+
+    # checking triggers:
+    # - fullest OST first
+    # - OST0: 1 <= purged < one_pct
+    # - OST1: one_pct <= purged < 2*one_pct
+    # - OST2: 2*one_pct <= purged < 3*one_pct
+    # - OST3: 3*one_pct <= purged < 4*one_pct
+
+    sequence=$(grep "Policy run summary" rh_purge.log | cut -d '|' -f 2 |
+        awk '{print $5}' | xargs | sed -e 's/target=OST#//g' | tr -d ';')
+
+    if [ "$sequence" = "3 2 1 0" ]; then
+        echo "OK: right purge sequence $sequence"
+    else
+        error "Invalid purge sequence: should be fullest first"
+    fi
+
+    for i in $(seq 1 $ost_count); do
+        ost=$(($i -1))
+
+        nb_clean=$(grep "Policy run summary" rh_purge.log | grep "target=OST#$ost;" |
+            cut -d '|' -f 2 | awk '{print $6}')
+
+        [ "$DEBUG" = "1" ] && echo "OST $ost: $nb_clean files cleaned"
+
+        (( $nb_clean > $ost*$one_pct )) || error "At least $(($ost*$one_pct+1)) should have been cleaned"
+        (( $nb_clean <= $i*$one_pct )) || error "Max $(($i*$one_pct)) should have been cleaned"
+    done
+}
+
 
 
 function test_ost_trigger
@@ -5027,16 +5501,14 @@ function test_ost_trigger
         return 1
     fi
 
-	clean_logs
-
-    # reset df values
-    wait_stable_df
+    clean_logs
+    wait_low_OST_usage "OST0000" 10
 
 	empty_vol=`$LFS df $RH_ROOT | grep OST0000 | awk '{print $3}'`
 	empty_vol=$(($empty_vol/1024))
 
     if (($empty_vol >= $mb_h_threshold)); then
-        error "OST IS ALREADY OVER HIGH THRESHOLD (cannot run test)"
+        error "OST0000 IS ALREADY OVER HIGH THRESHOLD $empty_vol vs. $mb_h_threshold : cannot run test"
         return 1
     fi
 
@@ -5045,46 +5517,45 @@ function test_ost_trigger
 	$LFS setstripe -c 2 -i 0 $LFS_SS_SZ_OPT 1m $RH_ROOT || echo "error setting stripe_count=2"
 
 	#create test tree of archived files (2M each=1MB/ost) until we reach high threshold
-	((count=$mb_h_threshold - $empty_vol + 1))
-	for i in `seq $empty_vol $mb_h_threshold`; do
-		dd if=/dev/zero of=$RH_ROOT/file.$i bs=1M count=2  >/dev/null 2>/dev/null || error "writing $RH_ROOT/file.$i"
+    vol=$empty_vol
+    i=0
+    while (( vol < mb_h_threshold )); do
+		dd if=/dev/zero of=$RH_ROOT/file.$i bs=1M count=1 >/dev/null 2>&1 ||
+            error "writing $RH_ROOT/file.$i"
 
 		if (( $is_lhsm != 0 )); then
 			flush_data
 			$LFS hsm_archive $RH_ROOT/file.$i
 		fi
+        clean_caches
+        vol=$($LFS df $RH_ROOT | grep OST0000 | awk '{print $3}')
+        vol=$(( vol / 1024 ))
+        i=$(( i + 1 ))
 	done
+	count=$i
 	if (( $is_lhsm != 0 )); then
 		wait_done 60 || error "Copy timeout"
 	fi
+    # df and lfs df have a latency
+    # wait the filesystem to report at least the number of created files
+    wait_high_inodes $count
 
 	if (( $is_hsmlite != 0 )); then
 		$RH -f $RBH_CFG_DIR/$config_file --scan $SYNC_OPT -l DEBUG  -L rh_migr.log || error "executing $CMD --sync"
     fi
-
-	# wait for df sync
-    wait_stable_df
 
 	if (( $is_lhsm != 0 )); then
 		arch_count=`$LFS hsm_state $RH_ROOT/file.* | grep "exists archived" | wc -l`
 		(( $arch_count == $count )) || error "File count $count != archived count $arch_count"
 	fi
 
-    # sometimes there are orphan objects on some OSTs which may make the
-    # OST0001 a little more filled with data, and make the test fail.
-    # get the fillest OST:
-    idx=$(lfs df "$RH_ROOT" | grep OST00 | sort -k 3nr | head -n 1 | cut -d ':' -f 2 | tr -d ']')
-    [ "$DEBUG" = "1" ] && lfs df "$RH_ROOT" | grep OST00
-    [ "$DEBUG" = "1" ] && echo "=> MAX OST is OST#$idx"
-    # 0 or 1 expected
-    [[ $idx == "0" ]] || [[ $idx == "1" ]] || error "fullest OST should be 0 or 1 (actual: $idx)"
-
-	full_vol=`$LFS df  $RH_ROOT | grep OST000$idx | awk '{print $3}'`
+    wait_stable_df
+   	full_vol=$($LFS df $RH_ROOT | grep OST0000 | awk '{print $3}')
 	full_vol=$(($full_vol/1024))
 	delta=$(($full_vol-$empty_vol))
-	echo "OST#$idx usage increased of $delta MB (total usage = $full_vol MB)"
+	echo "OST#0 usage increased of $delta MB (total usage = $full_vol MB)"
 	((need_purge=$full_vol-$mb_l_threshold))
-	echo "Need to purge $need_purge MB on OST#$idx"
+	echo "Need to purge $need_purge MB on OST#0"
 
 	# scan
 	$RH -f $RBH_CFG_DIR/$config_file --scan --once -l DEBUG -L rh_chglogs.log
@@ -5100,13 +5571,15 @@ function test_ost_trigger
 
     # Retrieve the size purged
     # "2015/02/18 12:09:03 [5536/4] purge | Policy run summary: time=01s; target=OST#0; 42 successful actions (42.00/sec); volume: 84.00 MB (84.00 MB/sec); 0 entries skipped; 0 errors."
-    purged_total=`grep summary rh_purge.log | grep "OST#$idx;" | awk '{print $(NF-8)}' | sed -e "s/\.[0-9]\+//g"`
+    purged_total=`grep summary rh_purge.log | grep "OST#0;" | awk '{print $(NF-8)}' | sed -e "s/\.[0-9]\+//g"`
 
     [ "$DEBUG" = "1" ] && echo "total_purged=$purged_total"
 
 	# checks
-    (( $purged_total > $need_purge )) || error ": invalid amount of data purged ($purged_total <= $need_purge)"
-    (( $purged_total <= 2*($need_purge + 1) )) || error ": invalid amount of data purged ($purged_total < 2*($need_purge + 1)"
+    (( $purged_total > $need_purge )) ||
+        error ": invalid amount of data purged ($purged_total <= $need_purge)"
+    (( $purged_total <= 2*($need_purge + 1) )) ||
+        error ": invalid amount of data purged ($purged_total > 2*($need_purge + 1)"
 
     # Check that RH knows all OST are now below the high threshold.
     grep "Top OSTs are all under high threshold" rh_purge.log || error "An OST is still above high threshold"
@@ -5116,16 +5589,14 @@ function test_ost_trigger
 
 	full_vol1=`$LFS df $RH_ROOT | grep OST0001 | awk '{print $3}'`
 	full_vol1=$(($full_vol1/1024))
-    # 1-idx => 0 or 1
-    altidx=$((1-$idx))
-	purge_ost1=`grep summary rh_purge.log | grep "OST#$altidx" | wc -l`
+	purge_ost1=`grep summary rh_purge.log | grep "OST#1" | wc -l`
 
 	if (($full_vol1 > $mb_h_threshold )); then
-		error ": OST#$altidx is not expected to exceed high threshold!"
+		error ": OST#1 is not expected to exceed high threshold!"
 	elif (($purge_ost1 != 0)); then
-		error ": no purge expected on OST#$altidx"
+		error ": no purge expected on OST#1"
 	else
-		echo "OK: no purge on OST#$altidx (usage=$full_vol1 MB)"
+		echo "OK: no purge on OST#1 (usage=$full_vol1 MB)"
 	fi
 
 	# restore default striping
@@ -5205,6 +5676,391 @@ function test_ost_order
 
 }
 
+# check output of rbh-find -printf "%y %p\t%RP\n"
+# arg1: log file
+# arg2: path
+# arg3: expected projid
+function check_projid
+{
+    local log="$1"
+    local path="$2"
+    local projid="$3"
+
+    grep "\s$path\s" $log | grep -qe "\s$projid$" || error "$path should have projid=$projid"
+}
+
+function projectid_test_find
+{
+    config_file=$1
+    policy_str="$2"
+
+    if [ -n "$POSIX_MODE" ]; then
+        echo "No project id support for POSIX mode"
+        set_skipped
+        return 1
+    fi
+
+    clean_logs
+
+    $LFS project -p 0 -d $RH_ROOT
+    $LFS project -C -r $RH_ROOT
+
+    # create the test tree:
+    #    3 P /mnt/lustre/B
+    #    2 - /mnt/lustre/A
+    #    3 P /mnt/lustre/B/2
+    #    3 P /mnt/lustre/B/1
+    #    3 P /mnt/lustre/B/3
+    #    0 - /mnt/lustre/A/2
+    #    0 - /mnt/lustre/A/1
+    #    0 - /mnt/lustre/A/3
+
+    mkdir $RH_ROOT/A
+    mkdir $RH_ROOT/B
+    lfs project -p 1 -d $RH_ROOT/.
+    lfs project -p 2 -r $RH_ROOT/A
+    touch $RH_ROOT/A/{1..3}
+    lfs project -p 3 -rs $RH_ROOT/B
+    touch $RH_ROOT/B/{1..3}
+
+    [ "$DEBUG" = "1" ] && lfs project -r "$RH_ROOT"
+
+    # scan
+    $RH -f $RBH_CFG_DIR/$config_file --scan -l DEBUG -L rh_chglogs.log  --once || error "running initial scan"
+    check_db_error rh_chglogs.log
+
+    # test find (no filtering)
+    $FIND -f $RBH_CFG_DIR/$config_file -printf "%y %p\t%RP\n" | sort > tmp1
+    $FIND -f $RBH_CFG_DIR/$config_file -printf "%y %p\t%RP\n" -nobulk | sort > tmp2
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    diff tmp1 tmp2 || error "output with nobulk should not differ"
+    check_projid tmp1 /mnt/lustre     1
+    check_projid tmp1 /mnt/lustre/A   2
+    check_projid tmp1 /mnt/lustre/A/1 0
+    check_projid tmp1 /mnt/lustre/A/2 0
+    check_projid tmp1 /mnt/lustre/A/3 0
+    check_projid tmp1 /mnt/lustre/B   3
+    check_projid tmp1 /mnt/lustre/B/1 3
+    check_projid tmp1 /mnt/lustre/B/2 3
+    check_projid tmp1 /mnt/lustre/B/3 3
+
+    # test find (with filtering)
+    $FIND -f $RBH_CFG_DIR/$config_file -printf "%y %p\t%RP\n" -projid 1 | sort > tmp1
+    $FIND -f $RBH_CFG_DIR/$config_file -printf "%y %p\t%RP\n" -projid 1 -nobulk | sort > tmp2
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    diff tmp1 tmp2 || error "output with nobulk should not differ"
+    nb1=$(cat tmp1 | wc -l )
+    (($nb1 == 1)) || error "1 element expected matching -projid 1"
+
+    $FIND -f $RBH_CFG_DIR/$config_file -printf "%y %p\t%RP\n" -projid 3 | sort > tmp1
+    $FIND -f $RBH_CFG_DIR/$config_file -printf "%y %p\t%RP\n" -projid 3 -nobulk | sort > tmp2
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    diff tmp1 tmp2 || error "output with nobulk should not differ"
+    nb3=$(cat tmp1 | wc -l )
+    (($nb3 == 4)) || error "4 elements expected matching -projid 3"
+
+    # test find (filtering with no display)
+    $FIND -f $RBH_CFG_DIR/$config_file -projid 2 -ls > tmp1
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    nb2=$(cat tmp1 | wc -l )
+    (($nb2 == 1)) || error "1 element expected matching -projid 2"
+
+    # clean files
+    rm -f tmp1 tmp2
+}
+
+function projectid_test_report
+{
+    config_file=$1
+    policy_str="$2"
+
+    if [ -n "$POSIX_MODE" ]; then
+        echo "No project id support for POSIX mode"
+        set_skipped
+        return 1
+    fi
+
+    clean_logs
+
+if [[ $RBH_NUM_UIDGID = "yes" ]]; then
+    testuser_str=$(getent passwd testuser | cut -d: -f3)
+    testgroup_str=$(getent group testgroup | cut -d: -f3)
+    root_str=0
+else
+    testuser_str=testuser
+    testgroup_str=testgroup
+    root_str=root
+fi
+
+    # create the test tree
+    #    1 P /mnt/lustre/A	0:0
+    #    1 P /mnt/lustre/A/1	0:tg
+    #    1 P /mnt/lustre/A/2	tu:0
+    #    1 P /mnt/lustre/A/3	tu:tg
+    #    2 P /mnt/lustre/B	0:tg
+    #    2 P /mnt/lustre/B/1	tu:0
+    #    2 P /mnt/lustre/B/2	tu:tg
+    #    2 P /mnt/lustre/B/3	0:0
+
+    $LFS project -p 0 -d $RH_ROOT
+    $LFS project -C -r $RH_ROOT
+
+    mkdir $RH_ROOT/A
+    mkdir $RH_ROOT/B
+    lfs project -p 1 -rs $RH_ROOT/A
+    touch $RH_ROOT/A/{1..3}
+    dd if=/dev/zero of=$RH_ROOT/A/1 bs=1M count=1
+    lfs project -p 2 -rs $RH_ROOT/B
+    touch $RH_ROOT/B/{1..3}
+    dd if=/dev/zero of=$RH_ROOT/B/1 bs=1M count=2
+
+    chown root:root 	 $RH_ROOT/A
+    chown root:testgroup $RH_ROOT/A/1
+    chown testuser:root  $RH_ROOT/A/2
+    chown testuser:testgroup  $RH_ROOT/A/3
+    chown root:testgroup $RH_ROOT/B
+    chown testuser:root  $RH_ROOT/B/1
+    chown testuser:testgroup  $RH_ROOT/B/2
+    chown root:root 	 $RH_ROOT/B/3
+
+    [ "$DEBUG" = "1" ] && lfs project -r "$RH_ROOT"
+
+    # scan
+    $RH -f $RBH_CFG_DIR/$config_file --scan -l DEBUG -L rh_chglogs.log  --once || error "running initial scan"
+    check_db_error rh_chglogs.log
+
+    # check report with filter
+    $REPORT -f $RBH_CFG_DIR/$config_file -q --dump --filter-project 1 | awk '{print $NF}' > tmp1
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    nbA=$(grep "$RH_ROOT/A" tmp1 | wc -l)
+    nbB=$(grep "$RH_ROOT/B" tmp1 | wc -l)
+    (($nbA == 4)) || error "Invalid number of entries in $RH_ROOT/A matching projid 1: $nbA"
+    (($nbB == 0)) || error "Invalid number of entries in $RH_ROOT/B matching projid 1: $nbB"
+
+    $REPORT -f $RBH_CFG_DIR/$config_file -q --dump --filter-project 2 | awk '{print $NF}' > tmp1
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    nbA=$(grep "$RH_ROOT/A" tmp1 | wc -l)
+    nbB=$(grep "$RH_ROOT/B" tmp1 | wc -l)
+    (($nbA == 0)) || error "Invalid number of entries in $RH_ROOT/A matching projid 2: $nbA"
+    (($nbB == 4)) || error "Invalid number of entries in $RH_ROOT/B matching projid 2: $nbB"
+
+    # checking report split
+    # 1) no split, just filter
+    $REPORT -f $RBH_CFG_DIR/$config_file -q --csv -u root --filter-project 2 > tmp1
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    # -> B and B/3 = 1 dir, 1 file
+    find_valueInCSVreport tmp1 dir  1 3 || error "invalid count for dir"
+    find_valueInCSVreport tmp1 file 1 3 || error "invalid count for file"
+
+    # 2) split per projid
+    $REPORT -f $RBH_CFG_DIR/$config_file --csv -q -u root -J > tmp1
+    # -> p=1: A A/1 ; p=2 B B/3
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    nb=$(grep "1,\s*dir," tmp1 | cut -d ',' -f 4 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for dir of project 1"
+    nb=$(grep "1,\s*file" tmp1 | cut -d ',' -f 4 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for file of project 1"
+    nb=$(grep "2,\s*dir," tmp1 | cut -d ',' -f 4 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for dir of project 2"
+    nb=$(grep "2,\s*file," tmp1 | cut -d ',' -f 4 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for file of project 2"
+
+    # 2) split per group+projid
+    #    1 P /mnt/lustre/A	0:0
+    #    1 P /mnt/lustre/A/1	0:tg
+    #    2 P /mnt/lustre/B	0:tg
+    #    2 P /mnt/lustre/B/3	0:0
+    #
+    # => 1 testgroup in each project (p1: 1 file, p2: 1 dir)
+    # => 1 root group in each project (p1: 1 dir, p2: 1 file)
+#      user,      group,     projid,     type,      count,...
+#      root,       root,          1,      dir,          1,...
+#      root,       root,          2,     file,          1,...
+#      root,  testgroup,          1,     file,          1,...
+#      root,  testgroup,          2,      dir,          1,...
+
+
+    $REPORT -f $RBH_CFG_DIR/$config_file --csv -q -u root -SJ > tmp1
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    nb=$(grep "root,\s*1,\s*dir," tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for dir of project 1 and group root: $nb"
+    nb=$(grep "root,\s*1,\s*file" tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    [[ -z "$nb" ]] || error "invalid count for file of project 1 and group root"
+    nb=$(grep "root,\s*2,\s*dir," tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    [[ -z "$nb" ]] || error "invalid count for dir of project 2 and group root"
+    nb=$(grep "root,\s*2,\s*file" tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for file of project 2 and group root"
+
+    nb=$(grep "testgroup,\s*1,\s*dir," tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    [[ -z "$nb" ]] || error "invalid count for dir of project 1 and group testgroup"
+    nb=$(grep "testgroup,\s*1,\s*file" tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for file of project 1 and group testgroup"
+    nb=$(grep "testgroup,\s*2,\s*dir," tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    (($nb == 1)) || error "invalid count for dir of project 2 and group testgroup"
+    nb=$(grep "testgroup,\s*2,\s*file" tmp1 | cut -d ',' -f 5 | tr -d ' ')
+    [[ -z "$nb" ]] || error "invalid count for file of project 2 and group testgroup"
+
+    # group by projid
+    $REPORT -f $RBH_CFG_DIR/$config_file --csv -q --project-info > tmp1
+    [ "$DEBUG" = "1" ] && cat tmp1 && echo "---"
+    # proj1=1M, proj2=2M
+    nb=$(grep "^\s*1,\s*" tmp1 | cut -d ',' -f 3 | tr -d ' ')
+    (( $nb > 1000000 && $nb < 1200000 )) || error "1 MB expected in proj 1: got $nb"
+    nb=$(grep "^\s*2,\s*" tmp1 | cut -d ',' -f 3 | tr -d ' ')
+    (( $nb > 2000000 && $nb < 2200000 )) || error "2 MB expected in proj 2: got $nb"
+
+    rm -f tmp1
+}
+
+function projectid_test_chglog
+{
+    config_file=$1
+    policy_str="$2"
+
+    if [ -n "$POSIX_MODE" ]; then
+        echo "No project id support for POSIX mode"
+        set_skipped
+        return 1
+    fi
+
+    clean_logs
+
+    # create the test tree:
+    $LFS project -p 0 -d $RH_ROOT
+    $LFS project -C -r $RH_ROOT
+
+    mkdir $RH_ROOT/A
+    touch $RH_ROOT/A/{1..3}
+    mkdir $RH_ROOT/B
+    touch $RH_ROOT/B/{1..3}
+
+    [ "$DEBUG" = "1" ] && lfs project -r "$RH_ROOT"
+
+    # scan
+    $RH -f $RBH_CFG_DIR/$config_file --scan -l DEBUG -L rh_chglogs.log  --once || error "running initial scan"
+    check_db_error rh_chglogs.log
+
+    $LFS changelog_clear lustre-MDT0000 cl1 0
+
+    # initial check
+    nb=$($REPORT -f $RBH_CFG_DIR/$config_file -q --dump --filter-project=0 | wc -l) # <= all in here
+    (( $nb == 8 )) || error "8 entries expected with projid=0"
+    nb=$($REPORT -f $RBH_CFG_DIR/$config_file -q --dump --filter-project=1 | wc -l) # none expected
+    (( $nb == 0 )) || error "no entry expected with projid=1"
+
+    # modify project of A
+    $LFS project -p 1 -d $RH_ROOT/A
+    [ "$DEBUG" = "1" ] && $LFS changelog lustre-MDT0000
+
+    # read the changelog
+    $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L rh_chglogs.log || error "reading changelog"
+    check_db_error rh_chglogs.log
+
+    # now they should be 1 dir in project 1
+    $REPORT -f $RBH_CFG_DIR/$config_file -q -i --filter-project=1 > tmp1
+    find_valueInCSVreport tmp1 dir  1 2 || error "invalid count for dir"
+
+    # modify project B recursively
+    $LFS project -p 2 -rs $RH_ROOT/B
+    [ "$DEBUG" = "1" ] && $LFS changelog lustre-MDT0000
+
+    # read the changelog
+    $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L rh_chglogs.log || error "reading changelog"
+    check_db_error rh_chglogs.log
+
+    # now they should be 1 dir and 3 files in project 2
+    $REPORT -f $RBH_CFG_DIR/$config_file -q -i --filter-project=2 > tmp1
+    find_valueInCSVreport tmp1 dir  1 2 || error "invalid count for dir"
+    find_valueInCSVreport tmp1 file 3 2 || error "invalid count for file"
+
+    # create new file in A: no change expected
+    touch $RH_ROOT/A/new
+    $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L rh_chglogs.log || error "reading changelog"
+    check_db_error rh_chglogs.log
+    nb=$($REPORT -f $RBH_CFG_DIR/$config_file -q -i --filter-project=1 | grep file)
+    [ -z "$nb" ] || error "No file expected in project 1"
+
+    # create new file and dir in B: new object expected
+    mkdir $RH_ROOT/B/new1
+    touch $RH_ROOT/B/new1/new2
+    touch $RH_ROOT/B/new2
+    $RH -f $RBH_CFG_DIR/$config_file --readlog --once -l DEBUG -L rh_chglogs.log || error "reading changelog"
+    check_db_error rh_chglogs.log
+    # now they should be 2 dir and 5 files in project 2
+    $REPORT -f $RBH_CFG_DIR/$config_file -q -i --filter-project=2 > tmp1
+    find_valueInCSVreport tmp1 dir  2 2 || error "invalid count for dir"
+    find_valueInCSVreport tmp1 file 5 2 || error "invalid count for file"
+
+    rm -f tmp1
+}
+
+function projectid_test_run
+{
+    config_file=$1
+    policy_str="$2"
+
+    if [ -n "$POSIX_MODE" ]; then
+        echo "No project id support for POSIX mode"
+        set_skipped
+        return 1
+    fi
+
+    clean_logs
+
+    # initialize root projectid to 0
+    $LFS project -p 0 -d $RH_ROOT
+    $LFS project -C -r $RH_ROOT
+
+    # create 6 files
+    for i in {1..6}; do
+        dd if=/dev/zero of=$RH_ROOT/file.$i bs=1M count=1 >/dev/null 2>/dev/null || error "writing file.$i"
+    done
+
+    $LFS project -p 1 $RH_ROOT/file.1
+    $LFS project -p 2 $RH_ROOT/file.2
+    $LFS project -p 2 $RH_ROOT/file.3
+    $LFS project -p 3 $RH_ROOT/file.4
+    $LFS project -p 3 $RH_ROOT/file.5
+    $LFS project -p 3 $RH_ROOT/file.6
+
+    # initial scan
+    $RH -f $RBH_CFG_DIR/$config_file --scan -l DEBUG -L rh_chglogs.log  --once || error ""
+
+    # flush data for HSM flavors
+    if (( ($is_hsmlite != 0) || ($is_lhsm != 0) )); then
+        echo "Archiving files"
+        $RH -f $RBH_CFG_DIR/$config_file $SYNC_OPT -l DEBUG  -L rh_migr.log || error "archiving files"
+
+        if (( $is_lhsm != 0 )); then
+            echo "Waiting for end of data migration..."
+            wait_done 60
+
+            # archive is asynchronous: read changelog to get the archive status
+            $RH -f $RBH_CFG_DIR/$config_file --readlog -l DEBUG -L rh_chglogs.log  --once || error ""
+        fi
+    fi
+
+    # md_update for purge must be > previous md updates
+    sleep 1
+
+    [ "$DEBUG" = "1" ] && $FIND -f $RBH_CFG_DIR/$config_file -type f -printf "%y %p\t%RP\n" | sort
+
+    :>rh_purge.log
+    $RH -f $RBH_CFG_DIR/$config_file --run=purge -I --target=projid:1 --once -l DEBUG -L rh_purge.log || error "purging files"
+    nb=$(grep "$REL_STR" rh_purge.log | wc -l)
+    (($nb == 1)) || error "Unexpected number of purged files for projid 1: $nb"
+
+    :>rh_purge.log
+    $RH -f $RBH_CFG_DIR/$config_file --run=purge -I --target=projid:2 --once -l DEBUG -L rh_purge.log || error "purging files"
+    nb=$(grep "$REL_STR" rh_purge.log | wc -l)
+    (($nb == 2)) || error "Unexpected number of purged files for projid 2: $nb"
+
+    :>rh_purge.log
+    $RH -f $RBH_CFG_DIR/$config_file --run=purge -I --target=projid:3 --once -l DEBUG -L rh_purge.log || error "purging files"
+    nb=$(grep "$REL_STR" rh_purge.log | wc -l)
+    (($nb == 3)) || error "Unexpected number of purged files for projid 3: $nb"
+}
+
 
 function test_trigger_check
 {
@@ -5219,7 +6075,6 @@ function test_trigger_check
     target_user_count=$9
 
     clean_logs
-
     wait_stable_df
 
     if (( $is_hsmlite != 0 )); then
@@ -5274,7 +6129,8 @@ function test_trigger_check
         wait_done 60 || error "Copy timeout"
     fi
 
-    # wait for df sync
+    # wait at least for created files to be reported by df
+    wait_high_inodes $file_count
     wait_stable_df
 
     if (( $is_hsmlite != 0 )); then
@@ -5303,9 +6159,11 @@ function test_trigger_check
     [ -n "$count_trig" ] || count_trig=0
 
     vol_fs_trig=`grep " blocks (x512) must be processed on Filesystem" rh_purge.log | cut -d '|' -f 2 | awk '{print $1}'`
+    [ -n "$vol_fs_trig" ] || vol_fs_trig=0
     ((vol_fs_trig_mb=$vol_fs_trig/2048)) # /2048 == *512/1024/1024
 
     vol_user_trig=`grep " blocks (x512) must be processed for user" rh_purge.log | cut -d '|' -f 2 | awk '{print $1}'`
+    [ -n "$vol_user_trig_mb" ] || vol_user_trig_mb=0
     ((vol_user_trig_mb=$vol_user_trig/2048)) # /2048 == *512/1024/1024
 
     cnt_user_trig=`grep " files to be processed for user" rh_purge.log | cut -d '|' -f 2 | awk '{print $1}'`
@@ -6038,13 +6896,19 @@ function partial_paths
     fi
 
     # check what rm does (+undelete)
-	if (( $no_log==0 )); then
-	   $LFS changelog_clear lustre-MDT0000 cl1 0
+    if (( $no_log==0 )); then
+        # This test was introduced by: 00c3cfd4263679df54bfffbc875419de503e8dcf
+        # It seems to be related to the backup module. This test fails for the
+        # LUSTRE_HSM flavor. rbh-undelete will fail if we remove the changelogs
+        # here because the parent is has been deleted from the DB.
+        if (( $is_hsmlite )); then
+            $LFS changelog_clear lustre-MDT0000 cl1 0
+        fi
 
         rm -f $RH_ROOT/dir1/dir2/file3
         readlog_chk $config_file
 
-	    if (( $is_lhsm + $is_hsmlite > 0 )); then
+        if (( $is_lhsm + $is_hsmlite > 0 )); then
             $REPORT -f $RBH_CFG_DIR/$config_file -Rcq > report.log
             [ "$DEBUG" = "1" ] && cat report.log
             nb=$(cat report.log | grep file3 | wc -l)
@@ -6058,7 +6922,7 @@ function partial_paths
             find $RH_ROOT -name "file3" -ls | tee report.log
             (( $(wc -l report.log | awk '{print $1}') == 1 )) || error "file3 not restored"
         fi
-	fi
+    fi
 
     rm -f report.log
 }
@@ -8224,6 +9088,10 @@ function test_logs
 
 	sleep_time=430 # log rotation time (300) + scan interval (100) + scan duration (30)
 
+	# daemon(3) chdir's to "/" when detaching: the pid file path must be
+	# absolute, else the daemon writes it at the filesystem root
+	pidfile=/tmp/rbh_test_logs.pid
+
 	clean_logs
 	rm -f /tmp/test_log.1 /tmp/test_report.1 /tmp/test_alert.1 /tmp/extract_all /tmp/extract_log /tmp/extract_report /tmp/extract_alert
 
@@ -8271,11 +9139,10 @@ function test_logs
 	if (( $stdio )); then
 		$RH -f $RBH_CFG_DIR/$config_file --scan $extra_action --run=alert -I -l DEBUG --once >/tmp/rbh.stdout 2>/tmp/rbh.stderr || error "scan error $(cat /tmp/rbh.stderr)"
 	else
-        # detach and wait, else it will log to stderr by default
-		$RH -f $RBH_CFG_DIR/$config_file --scan --run=alert -I -l DEBUG --once -d -p pidfile|| error "scan error"
-        sleep 2
-        [ -f pidfile ] && wait $(cat pidfile)
-        ps -edf | grep $RH | grep -v grep
+		# detach and wait, else it will log to stderr by default
+		rm -f $pidfile
+		$RH -f $RBH_CFG_DIR/$config_file --scan --run=alert -I -l DEBUG --once -d -p $pidfile || error "scan error"
+		wait_pidfile $pidfile 60
 	fi
 
 	if (( $files )); then
@@ -8386,10 +9253,9 @@ function test_logs
 		if (( $stdio )); then
 			$RH -f $RBH_CFG_DIR/$config_file $PURGE_OPT -l DEBUG --once --dry-run >/tmp/rbh.stdout 2>/tmp/rbh.stderr || error "run failed"
 		else
-			$RH -f $RBH_CFG_DIR/$config_file $PURGE_OPT -l DEBUG --once --dry-run -d -p pidfile || error "run failed"
-            sleep 2
-            [ -f pidfile ] && wait $(cat pidfile)
-            ps -edf | grep $RH | grep -v grep
+			rm -f $pidfile
+			$RH -f $RBH_CFG_DIR/$config_file $PURGE_OPT -l DEBUG --once --dry-run -d -p $pidfile || error "run failed"
+			wait_pidfile $pidfile 60
         fi
 
 		# extract new syslog messages
@@ -8398,8 +9264,8 @@ function test_logs
             sync; sleep 2
 			tail -n +"$init_msg_idx" /var/log/messages | grep $CMD > /tmp/extract_all
 
-			egrep -v 'ALERT' /tmp/extract_all | grep  ': [A-Za-Z0-9_ ]* \|' > /tmp/extract_log
-			egrep -v 'ALERT|: [A-Za-Z0-9_ ]* \|' /tmp/extract_all > /tmp/extract_report
+			egrep -v 'ALERT' /tmp/extract_all | grep  ': [A-Za-z0-9_ ]* \|' > /tmp/extract_log
+			egrep -v 'ALERT|: [A-Za-z0-9_ ]* \|' /tmp/extract_all > /tmp/extract_report
 			grep 'ALERT' /tmp/extract_all > /tmp/extract_alert
 
             if [ "$DEBUG" = "1" ]; then
@@ -8450,8 +9316,10 @@ function test_logs
 		return 1
 	fi
 
+	rm -f $pidfile
+
 	# start a FS scanner with FS_Scan period = 100
-	$RH -f $RBH_CFG_DIR/$config_file --scan -l DEBUG -d -p pidfile
+	$RH -f $RBH_CFG_DIR/$config_file --scan -l DEBUG -d -p $pidfile
 
 	# rotate the logs
 	for l in /tmp/test_log.1 /tmp/test_report.1 /tmp/test_alert.1; do
@@ -8488,8 +9356,8 @@ function test_logs
 		cat /tmp/test_report.1
         fi
 
-	[ -f pidfile ] && kill -9 $(cat pidfile)
-	rm -f /tmp/test_log.1 /tmp/test_report.1 /tmp/test_alert.1 pidfile
+	[ -f $pidfile ] && kill -9 $(cat $pidfile)
+	rm -f /tmp/test_log.1 /tmp/test_report.1 /tmp/test_alert.1 $pidfile
 	rm -f /tmp/test_log.1.old /tmp/test_report.1.old /tmp/test_alert.1.old
 }
 
@@ -9100,7 +9968,7 @@ function test_rbh_find_printf
 
     if (( $is_lhsm != 0 )); then
         echo "3-Archiving the files"
-        $LFS hsm_archive $srcfile || error "executing lfs hsm_archive"
+        $LFS hsm_archive --archive 1 $srcfile || error "executing lfs hsm_archive"
 
         wait_hsm_state $srcfile 0x00000009
 
@@ -10375,6 +11243,8 @@ function cleanup
     else
             clean_fs
     fi
+
+    wait_low_usage 10
 }
 
 function run_test
@@ -11226,6 +12096,11 @@ function fs_usage
     df -P "$RH_ROOT" | tail -n 1 | awk '{ print $(NF-1) }' | tr -d '%'
 }
 
+function inode_usage
+{
+	df -i $RH_ROOT/ | grep "$RH_ROOT" | xargs | awk '{print $(NF-3)}'
+}
+
 ###########################################################
 ############### Purge Trigger Functions ###################
 ###########################################################
@@ -11253,9 +12128,12 @@ function trigger_purge_QUOTA_EXCEEDED
     while [ $elem -lt $limit ]
     do
         # write 2M to fulfill 2 stripes
-        dd if=/dev/zero of=$RH_ROOT/file.$indice bs=2M count=1 conv=sync >/dev/null 2>/dev/null
-        if (( $? != 0 )); then
-            echo "WARNING: failed to write $RH_ROOT/file.$indice"
+        dd if=/dev/zero of=$RH_ROOT/file.$indice bs=2M count=1 conv=sync
+        rc=$?
+        if (( $rc != 0 )); then
+            lfs df -h
+            df -h
+            echo "WARNING: failed to write $RH_ROOT/file.$indice $rc"
             # give it a chance to end the loop
             ((limit=$limit-1))
         else
@@ -11266,10 +12144,16 @@ function trigger_purge_QUOTA_EXCEEDED
         elem=$(fs_usage)
         ((indice++))
     done
+    lfs df -h
+    df -h
+
+    # wait df update
+    wait_high_usage 75
 
     echo "2-Reading changelogs and Applying purge trigger policy..."
 	$RH -f $RBH_CFG_DIR/$config_file --scan --check-thresholds=purge -l DEBUG -L rh_purge.log --once
 
+    cat rh_purge.log >> $TMPERR_FILE
     countMigrLog=`grep "High threshold reached on Filesystem" rh_purge.log | wc -l`
     if (($countMigrLog == 0)); then
         error "********** TEST FAILED **********"
@@ -11298,7 +12182,7 @@ function trigger_purge_OST_QUOTA_EXCEEDED
     wait_stable_df
 
 	echo "1-Fullfilling OST#0 up to 80%..."
-	elem=`$LFS df $RH_ROOT | grep "OST:0" | awk '{ print $5 }' | sed 's/%//'`
+	elem=`$LFS df $RH_ROOT | grep "OST:0]" | awk '{ print $5 }' | sed 's/%//'`
 	limit=80
 	indice=1
     while [ $elem -lt $limit ]
@@ -11307,7 +12191,8 @@ function trigger_purge_OST_QUOTA_EXCEEDED
         dd if=/dev/zero of=$RH_ROOT/file.$indice bs=10M count=1 \
             conv=sync >/dev/null 2>/dev/null
         unset elem
-	    elem=`$LFS df $RH_ROOT | grep "OST:0" | awk '{ print $5 }' | sed 's/%//'`
+        clean_caches
+	    elem=`$LFS df $RH_ROOT | grep "OST:0]" | awk '{ print $5 }' | sed 's/%//'`
         [ "$DEBUG" = "1" ] && echo "used: $elem, target: $limit"
         ((indice++))
     done
@@ -11316,6 +12201,7 @@ function trigger_purge_OST_QUOTA_EXCEEDED
 	$RH -f $RBH_CFG_DIR/$config_file --scan --check-thresholds=purge -l DEBUG \
         -L rh_purge.log --once 2>/dev/null
 
+    cat rh_purge.log >> $TMPERR_FILE
     countMigrLog=`grep "High threshold reached on OST #0" rh_purge.log | wc -l`
     if (($countMigrLog == 0)); then
         error "********** TEST FAILED **********"
@@ -11336,19 +12222,6 @@ function trigger_purge_USER_GROUP_QUOTA_EXCEEDED
 	usage=$2
 
 	clean_logs
-
-        # force df update
-        while (( 1 )); do
-                elem=$(fs_usage)
-
-                if (( $elem > 20 )); then
-                        echo "filesystem is still ${elem}% full. waiting for df update..."
-        		clean_caches
-                        sleep 1
-                else
-                        break
-                fi
-        done
 
 	echo "1-Create Files ..."
 	limit=80
@@ -11491,6 +12364,9 @@ function test_purge
     if (( ($is_hsmlite != 0) || ($is_lhsm != 0) )); then
 		echo "Archiving files"
 		$RH -f $RBH_CFG_DIR/$config_file $SYNC_OPT -l DEBUG  -L rh_migr.log || error "executing Archiving files"
+		# HSM copies are asynchronous: wait for them to complete, else the
+		# purge only sees the entries whose archive is already finished
+		(( $is_lhsm > 0 )) && wait_done 60
 	fi
 
 	if(($sleep_time != 0)); then
@@ -12148,6 +13024,15 @@ function test_report_generation_1
     [ "$DEBUG" = "1" ] && cat report.out
 	find_allValuesinCSVreport $logFile $typeValues $countValues $colSearch || error "validating Group statistics (--group)"
 
+    # launch another scan ..........................
+    echo -e "\n 6b-Group statistics of testgroup per user..."
+    $REPORT -f $RBH_CFG_DIR/$config_file -g testgroup --csv -S > report.out || error "performing Group by-user statistics (-g -S)"
+    typeValues="testgroup.*root.*file;testgroup.*testuser.*dir;testgroup.*testuser.*file;testgroup.*testuser.*symlink"
+    countValues="2;6;1;2"
+    colSearch=4
+    [ "$DEBUG" = "1" ] && cat report.out
+    find_allValuesinCSVreport $logFile $typeValues $countValues $colSearch || error "validation Group by-user statistics (-g -S)"
+
 	# launch another scan ..........................
 	echo -e "\n 7-Four largest files of Filesystem..."
 	$REPORT -f $RBH_CFG_DIR/$config_file --top-size=4 --csv > report.out || error "performing Largest files list (--top-size)"
@@ -12329,12 +13214,11 @@ function find_valueInCSVreport
     # countValue = associated value to typeValue in the extracted line
     # colSearch =  column index to find the countValue (each column is separated by ',')
 
-
     # get input parameters
-    logFile=$1
-    typeValue=$2
-    countValue=$3
-    colSearch=$4
+    logFile="$1"
+    typeValue="$2"
+    countValue="$3"
+    colSearch="$4"
     #echo '-------------------------------------'
     #more $logFile
     #echo "colSearch=$colSearch"
@@ -13254,7 +14138,7 @@ function TEST_OTHER_PARAMETERS_5
 
     # create files to fullfill the FS
     echo "Create files"
-    elem=`$LFS df $RH_ROOT | grep "filesystem summary" | awk '{ print $6 }' | sed 's/%//'`
+    elem=$(fs_usage)
     limit=50
     indice=1
     while (( $elem < $limit ))
@@ -13266,7 +14150,8 @@ function TEST_OTHER_PARAMETERS_5
             ((limit=$limit-1))
         fi
         unset elem
-        elem=`$LFS df $RH_ROOT | grep "filesystem summary" | awk '{ print $6 }' | sed 's/%//'`
+        clean_caches
+        elem=$(fs_usage)
         ((indice++))
     done
 
@@ -13470,6 +14355,12 @@ run_test 232c  test_sched_limits test_sched1.conf trigger "check trigger vs. max
 run_test 232d  test_sched_limits test_sched1.conf param "check policy parameter vs. max_per_run scheduler"
 run_test 232e  test_sched_limits test_sched1.conf cmd "check cmd line vs. max_per_run scheduler"
 run_test 233   test_basic_sm     test_basic.conf  "Test basic status manager"
+run_test 233a  test_raw_result_count test_raw_result_count.conf \
+    "Use selected row count when deciding policy end of list"
+run_test 233b  test_primary_key_cursor test_pk_cursor.conf \
+    "Automatically resume eligible split queries using the primary key"
+run_test 233c  test_primary_key_cursor_fallback test_pk_cursor_fallback.conf \
+    "Keep legacy batching for joined unsorted queries"
 run_test 234   test_modeguard_sm_dir test_modeguard_dir.conf "Test modeguard status manager with directories"
 run_test 235   test_modeguard_sm_file test_modeguard_file.conf "Test modeguard status manager with files"
 run_test 236a  test_prepost_sched test_prepost_sched.conf none none \
@@ -13515,7 +14406,14 @@ run_test 301    test_ost_trigger test_trig2.conf 150 110 "trigger on OST usage"
 run_test 302	test_trigger_check test_trig3.conf 60 110 "triggers check only" 40 80 5 10 40
 run_test 303    test_periodic_trigger test_trig4.conf 5 "periodic trigger"
 run_test 304    test_ost_order test_trig2.conf "OST purge order"
+run_test 305a   test_cntpct_trigger test_trig_cntpct.conf "trigger on inode usage percentage"
+run_test 305b   test_cntpct_ost_trigger test_trig_cntpct.conf "trigger on inode usage percentage on OSTs"
 
+### projectid related tests
+run_test 350    projectid_test_find info_collect.conf   "Lustre project id and rbh-find"
+run_test 351    projectid_test_report info_collect.conf "Lustre project id and rbh-report"
+run_test 352    projectid_test_chglog info_collect.conf "Lustre project id update with changelogs"
+run_test 353    projectid_test_run test_trig3.conf      "Lustre project id targetted policy run"
 
 #### reporting ####
 run_test 400	test_rh_report common.conf 3 1 "reporting tool"

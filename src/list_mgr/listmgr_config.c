@@ -48,6 +48,7 @@ static void lmgr_cfg_set_default(void *module_config)
     conf->db_config.port = 0;
     conf->db_config.socket[0] = '\0';
     strcpy(conf->db_config.engine, "InnoDB");
+    conf->db_config.enforce_tls = true;
 
     /* Depending on the MariaDB version, the TokuDB compression
      * default can be either no compression or zlib compression. See
@@ -81,6 +82,7 @@ static void lmgr_cfg_write_default(FILE *output)
     print_line(output, 2, "port    :   (MySQL default)");
     print_line(output, 2, "socket  :   NONE");
     print_line(output, 2, "engine  :   InnoDB");
+    print_line(output, 2, "enforce_tls :   yes");
     print_end_block(output, 1);
 #elif defined(_SQLITE)
     print_begin_block(output, 1, SQLITE_CONFIG_BLOCK, NULL);
@@ -125,7 +127,7 @@ static int lmgr_cfg_read(config_file_t config, void *module_config,
 #ifdef _MYSQL
     static const char *db_allowed[] = {
         "server", "db", "user", "password", "password_file", "port", "socket",
-        "engine", "tokudb_compression", NULL
+        "engine", "tokudb_compression", "enforce_tls", NULL
     };
 
     const cfg_param_t db_params[] = {
@@ -149,6 +151,8 @@ static int lmgr_cfg_read(config_file_t config, void *module_config,
         {"tokudb_compression", PT_STRING, PFLG_NO_WILDCARDS,
          conf->db_config.tokudb_compression,
          sizeof(conf->db_config.tokudb_compression)}
+        ,
+        {"enforce_tls", PT_BOOL, 0, &conf->db_config.enforce_tls, 0}
         ,
         END_OF_PARAMS
     };
@@ -424,6 +428,7 @@ static void lmgr_cfg_write_template(FILE *output)
     print_line(output, 2, "# port   = 3306 ;");
     print_line(output, 2, "# socket = \"/tmp/mysql.sock\" ;");
     print_line(output, 2, "engine = InnoDB ;");
+    print_line(output, 2, "# enforce_tls = yes ;");
     print_end_block(output, 1);
 #elif defined(_SQLITE)
     print_begin_block(output, 1, SQLITE_CONFIG_BLOCK, NULL);

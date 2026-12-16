@@ -18,10 +18,17 @@
 $DEFAULT_DB = "main";
 //Support at least mysql/pgsql/sqlite
 
-$SSL_OPTIONS = array(
- PDO::MYSQL_ATTR_SSL_CA => '/var/www/robinhood/DigiCertGlobalRootCA.crt.pem',
- PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => false,
-);
+// Set to false to connect to the database without TLS options
+$SSL_ENABLED = true;
+$SSL_CA_FILE = '/var/www/robinhood/DigiCertGlobalRootCA.crt.pem';
+
+$SSL_OPTIONS = array();
+if ($SSL_ENABLED) {
+    $SSL_OPTIONS = array(
+        PDO::MYSQL_ATTR_SSL_CA => $SSL_CA_FILE,
+        PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => false,
+    );
+}
 
 $DBA = array();
 

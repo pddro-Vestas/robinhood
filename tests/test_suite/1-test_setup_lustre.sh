@@ -27,13 +27,13 @@ else
 fi
 
 function start_service {
-if [ -x /usr/bin/systemctl ]; then
-	#RHEL7
-	systemctl start $1
-else
-	#RHEL6 or less
-	service $1 start
-fi
+    if [ -x /usr/bin/systemctl ]; then
+        #RHEL7
+        systemctl start $1
+    else
+        #RHEL6 or less
+        service $1 start
+    fi
 }
 
 if rpm -q mariadb; then
@@ -82,11 +82,11 @@ if [[ $PURPOSE = "LUSTRE_HSM" ]]; then
     fi
 
 	echo "Checking if copytool is already running..."
-	if (( `pgrep -f lhsmtool_posix | wc -l` > 0 )); then
+	if (( `pgrep lhsmtool_posix | wc -l` > 0 )); then
 		echo "Already running"
 	else
 		mkdir -p $BKROOT
-		$COPYTOOL --hsm_root=$BKROOT --no-shadow --daemon /mnt/lustre2 &
+		$COPYTOOL --hsm_root=$BKROOT --no-shadow --daemon /mnt/lustre2 2>/dev/null &
 	fi
 fi
 
@@ -95,6 +95,7 @@ lctl set_param llite.lustre-*.statahead_max=0
 
 # lazy statfs make 'df' tests fail
 lctl set_param llite.lustre-*.lazystatfs=0
+lctl set_param llite.lustre-*.statfs_max_age=0
 
 # create testuser
 getent passwd testuser || useradd testuser || exit 1

@@ -3,7 +3,7 @@ ACLOCAL_AMFLAGS = -I autotools/m4
 check-valgrind:
 	make -C src/tests check-valgrind
 
-SUBDIRS=src scripts tests web_gui man
+SUBDIRS=src scripts tests web_gui man doc
 
 rpm_dir=`pwd`/rpms
 
@@ -63,14 +63,14 @@ mydist:
 
 rpms: robinhood.spec mydist
 	mkdir -p $(rpm_dir)/BUILD $(rpm_dir)/SPECS $(rpm_dir)/SRPMS $(rpm_dir)/RPMS
-	rpmbuild $(rpmbuild_opt) --define="_topdir $(rpm_dir)" \
+	rpmbuild $(rpmbuild_opt) $(RPMBUILD_EXTRA) --define="_topdir $(rpm_dir)" \
 		--define="dbversion $(dbversion)" --define="_prefix $(prefix)" \
 		--define="_sysconfdir @CONFDIR@" \
 		-ta $(distdir).tar.gz
 
 rpm: robinhood.spec mydist
 	mkdir -p $(rpm_dir)/BUILD $(rpm_dir)/SPECS $(rpm_dir)/SRPMS $(rpm_dir)/RPMS
-	rpmbuild $(rpmbuild_opt) --define="_topdir $(rpm_dir)" --define="_prefix $(prefix)" \
+	rpmbuild $(rpmbuild_opt) $(RPMBUILD_EXTRA) --define="_topdir $(rpm_dir)" --define="_prefix $(prefix)" \
 		--define="dbversion $(dbversion)" --define="_sysconfdir @CONFDIR@" \
 		--define="_prefix $(prefix)" -tb $(distdir).tar.gz
 
@@ -94,8 +94,6 @@ EXTRA_DIST= robinhood.spec robinhood.spec.in \
 	doc/admin_guides \
 	doc/install_webgui.txt \
 	ChangeLog \
-	$(srcdir)/doc/templates/includes/*.inc \
-	$(srcdir)/doc/templates/*.conf \
 	$(srcdir)/man/*.1
 
 

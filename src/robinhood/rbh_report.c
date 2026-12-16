@@ -54,6 +54,7 @@
 #define OPT_DUMP_STATUS 259
 #define OPT_CLASS_INFO  260
 #define OPT_STATUS_INFO 261
+#define OPT_PROJECT_INFO 262
 
 #define SET_NEXT_MAINT    300
 #define CLEAR_NEXT_MAINT  301
@@ -61,8 +62,6 @@
 #define OPT_BY_COUNT      310
 #define OPT_BY_AVGSIZE    311
 #define OPT_COUNT_MIN     312
-
-#define OPT_TOPRMDIR      320
 
 #define OPT_SIZE_PROFILE  330
 #define OPT_BY_SZ_RATIO   331
@@ -79,11 +78,13 @@
 #define OPT_FLAG_REVERSE        0x0100
 #define OPT_FLAG_SPROF          0x0200
 #define OPT_FLAG_BY_SZRATIO     0x0400
+#define OPT_FLAG_SPLITUSERPROJ  0x1000
 
 #define CSV(_x) !!((_x)&OPT_FLAG_CSV)
 #define NOHEADER(_x) !!((_x)&OPT_FLAG_NOHEADER)
 #define ISGROUP(_x) !!((_x)&OPT_FLAG_GROUP)
 #define ISSPLITUSERGROUP(_x) !!((_x)&OPT_FLAG_SPLITUSERGROUP)
+#define ISSPLITUSERPROJ(_x) !!((_x)&OPT_FLAG_SPLITUSERPROJ)
 #define FORCE_NO_ACCT(_x) !!((_x)&OPT_FLAG_NO_ACCT)
 #define SORT_BY_COUNT(_x) !!((_x)&OPT_FLAG_BY_COUNT)
 #define SORT_BY_AVGSIZE(_x) !!((_x)&OPT_FLAG_BY_AVGSIZE)
@@ -121,21 +122,16 @@ static struct option option_tab[] = {
     {"statusinfo", required_argument, NULL, OPT_STATUS_INFO},
     {"status-info", required_argument, NULL, OPT_STATUS_INFO},
 
+    {"projectinfo", optional_argument, NULL, OPT_PROJECT_INFO},
+    {"project-info", optional_argument, NULL, OPT_PROJECT_INFO},
+
     {"topdirs", optional_argument, NULL, 'd'},
     {"top-dirs", optional_argument, NULL, 'd'},
     {"topsize", optional_argument, NULL, 's'},
     {"top-size", optional_argument, NULL, 's'},
     {"topusers", optional_argument, NULL, 'U'},
     {"top-users", optional_argument, NULL, 'U'},
-
-    {"toppurge", optional_argument, NULL, 'p'}, /* deprecated */
-    {"top-purge", optional_argument, NULL, 'p'},    /* deprecated */
-    /* replacement for top-purge */
     {"oldest-files", optional_argument, NULL, 'o'},
-
-    {"toprmdir", optional_argument, NULL, OPT_TOPRMDIR},    /* deprecated */
-    {"top-rmdir", optional_argument, NULL, OPT_TOPRMDIR},   /* deprecated */
-    /* replacement for top-rmdir */
     {"oldest-empty-dirs", optional_argument, NULL, 'O'},
 
     {"deferred-rm", no_argument, NULL, 'R'},
@@ -154,8 +150,10 @@ static struct option option_tab[] = {
     /* additional options for topusers etc... */
     {"filter-path", required_argument, NULL, 'P'},
     {"filter-class", required_argument, NULL, 'C'},
+    {"filter-project", required_argument, NULL, 'p'},
 // filter status
     {"split-user-groups", no_argument, NULL, 'S'},
+    {"split-user-projects", no_argument, NULL, 'J'},
     {"by-count", no_argument, NULL, OPT_BY_COUNT},
     {"by-avgsize", no_argument, NULL, OPT_BY_AVGSIZE},
     {"by-avg-size", no_argument, NULL, OPT_BY_AVGSIZE},
@@ -187,7 +185,7 @@ static struct option option_tab[] = {
 
 };
 
-#define SHORT_OPT_STRING    "aiDe:u:g:d:s:p:rU:P:C:Rf:cql:hVFSo:O:"
+#define SHORT_OPT_STRING    "aiDe:u:g:d:s:rU:P:C:Rf:cql:hVFSJo:O:p:"
 
 static const char *cmd_help = _B "Usage:" B_ " %s [options]\n";
 
@@ -206,12 +204,15 @@ static const char *stats_help =
     "    " _B "--entry-info" B_ " " _U "path" U_ "|" _U "id" U_ ", "
            _B "-e" B_ " " _U "path" U_ "|" _U "id" U_ "\n"
     "        Display all information about the given entry.\n"
-    "    " _B "--user-info" B_ "[=" _U "username" U_ "], "
-           _B "-u" B_ " " _U "username" U_ "\n"
+    "    " _B "--user-info" B_ "[=" _U "username" U_ "], " _B "-u" B_ " " _U "username" U_ "\n"
     "        Display user statistics. Use optional parameter " _U "username" U_
-            " for retrieving stats about a single user.\n" "    " _B
-    "--group-info" B_ "[=" _U "groupname" U_ "], " _B "-g" B_ " " _U "groupname" U_ "\n" "        Display group statistics. Use optional parameter " _U
+            " for retrieving stats about a single user.\n"
+    "    " _B "--group-info" B_ "[=" _U "groupname" U_ "], " _B "-g" B_ " " _U "groupname" U_ "\n"
+    "        Display group statistics. Use optional parameter " _U
     "groupname" U_ " for retrieving stats about a single group.\n"
+    "    " _B "--project-info" B_ "[=" _U "projid" U_ "]\n"
+    "        Display project statistics. Use optional parameter " _U "projid" U_
+            " for retrieving stats about a single project.\n"
     "    " _B "--top-dirs" B_ "[=" _U "cnt" U_ "], " _B "-d" B_ " " _U "cnt" U_ "\n"
     "        Display largest directories. Optional argument indicates the number of directories to be returned (default: 20).\n"
     "    " _B "--top-size" B_ "[=" _U "cnt" U_ "], " _B "-s" B_ " " _U "cnt" U_ "\n"
@@ -256,6 +257,9 @@ static const char *filter_help =
     "    " _B "-C" B_ " " _U "class_expr" U_ ", "
            _B "--filter-class" B_ " " _U "class_expr" U_ "\n"
     "        Only report entries in the matching fileclasses.\n"
+    "    " _B "-p" B_ " " _U "projid" U_ ", "
+           _B "--filter-project" B_ " " _U "projid" U_ "\n"
+    "        Only report entries with the given project_id.\n"
     "    " _B "--count-min" B_ " " _U "cnt" U_ "\n"
     "        Display only topuser/userinfo with at least " _U "cnt" U_ " entries\n";
 
@@ -290,6 +294,8 @@ static const char *acct_help =
     "        Reverse sort order\n"
     "    " _B "-S" B_ ", " _B "--split-user-groups" B_ "\n"
     "        Display the report by user AND group\n"
+    "    " _B "-J" B_ ", " _B "--split-user-projects" B_ "\n"
+    "        Display the report by user AND projid\n"
     "    " _B "-F" B_ ", " _B "--force-no-acct" B_ "\n"
     "        Generate the report without using accounting table (slower)\n";
 
@@ -378,6 +384,7 @@ static lmgr_t lmgr;
 /* global filter variables */
 char path_filter[RBH_PATH_MAX] = "";
 char class_filter[1024] = "";
+int  projid = -1;
 unsigned int count_min = 0;
 
 /**
@@ -1185,6 +1192,23 @@ static int append_class_filter(lmgr_filter_t *filter, bool *initialized)
     return lmgr_simple_filter_add(filter, ATTR_INDEX_fileclass, LIKE, fv, 0);
 }
 
+/**
+ * add filter on project id
+ */
+static int append_project_filter(lmgr_filter_t *filter, bool *initialized)
+{
+    filter_value_t fv;
+
+    if ((initialized != NULL) && !(*initialized)) {
+        lmgr_simple_filter_init(filter);
+        *initialized = true;
+    }
+
+    fv.value.val_uint = projid;
+
+    return lmgr_simple_filter_add(filter, ATTR_INDEX_projid, EQUAL, fv, 0);
+}
+
 
 /*
  * Append global filters on path, class...
@@ -1211,6 +1235,15 @@ static int mk_global_filters(lmgr_filter_t *filter, bool do_display,
             printf("filter class: %s\n", class_format(class_filter));
 
         rc = append_class_filter(filter, initialized);
+        if (rc)
+            return rc;
+    }
+
+   if (projid != -1) {
+        if (do_display)
+            printf("filter projid: %u\n", projid);
+
+        rc = append_project_filter(filter, initialized);
         if (rc)
             return rc;
     }
@@ -1707,7 +1740,7 @@ static void report_usergroup_info(char *name, int flags)
     filter_value_t fv;
     int rc;
     unsigned int field_count = 0;
-    unsigned int shift = 0;
+    unsigned int head = 0;
     bool is_filter = false;
     bool display_header = !NOHEADER(flags);
     unsigned long long total_size, total_used, total_count;
@@ -1726,43 +1759,46 @@ static void report_usergroup_info(char *name, int flags)
      */
     report_field_descr_t user_info[USERINFOCOUNT_MAX];
 
-    if (ISSPLITUSERGROUP(flags) && ISGROUP(flags)) {
-        set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_gid,
-                                REPORT_GROUP_BY,
-                                REVERSE(flags) ? SORT_DESC : SORT_ASC);
-        field_count++;
+    head = 0;
+    /* user first, except if reporting groups */
+    if (!ISGROUP(flags)) {
         set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_uid,
                                 REPORT_GROUP_BY,
                                 REVERSE(flags) ? SORT_DESC : SORT_ASC);
         field_count++;
-        shift++;
-    } else if (ISSPLITUSERGROUP(flags) && !ISGROUP(flags)) {
-        set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_uid,
-                                REPORT_GROUP_BY,
-                                REVERSE(flags) ? SORT_DESC : SORT_ASC);
-        field_count++;
+        head++;
+    }
+    /* then add group if this is a group request or if the split is requested */
+    if (ISGROUP(flags) || ISSPLITUSERGROUP(flags)) {
         set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_gid,
                                 REPORT_GROUP_BY,
                                 REVERSE(flags) ? SORT_DESC : SORT_ASC);
         field_count++;
-        shift++;
-    } else if (ISGROUP(flags)) {
-        set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_gid,
+        head++;
+
+        /* group report + split, add user after group */
+        if (ISGROUP(flags) && ISSPLITUSERGROUP(flags)) {
+            set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_uid,
+                                    REPORT_GROUP_BY,
+                                    REVERSE(flags) ? SORT_DESC : SORT_ASC);
+            field_count++;
+            head++;
+        }
+    }
+    /* split by project if requested */
+    if (ISSPLITUSERPROJ(flags)) {
+        set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_projid,
                                 REPORT_GROUP_BY,
                                 REVERSE(flags) ? SORT_DESC : SORT_ASC);
         field_count++;
-    } else {
-        set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_uid,
-                                REPORT_GROUP_BY,
-                                REVERSE(flags) ? SORT_DESC : SORT_ASC);
-        field_count++;
+        head++;
     }
 
     set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_type,
                             REPORT_GROUP_BY,
                             REVERSE(flags) ? SORT_DESC : SORT_ASC);
     field_count++;
-    shift++;
+    head++;
 
     set_report_rec_nofilter(&user_info[field_count], ATTR_INDEX_COUNT,
                             REPORT_COUNT, SORT_NONE);
@@ -1852,11 +1888,11 @@ static void report_usergroup_info(char *name, int flags)
                        0);
         display_header = false; /* just display it once */
 
-        total_count += result[1 + shift].value_u.val_biguint;
+        total_count += result[head].value_u.val_biguint;
         /* this is a sum(size) => keep it as is */
-        total_size += result[2 + shift].value_u.val_biguint;
+        total_size += result[head + 1].value_u.val_biguint;
         /* this is a block count => multiply by 512 to get the space in bytes */
-        total_used += (result[3 + shift].value_u.val_biguint * DEV_BSIZE);
+        total_used += (result[head + 2].value_u.val_biguint * DEV_BSIZE);
     }
 
     ListMgr_CloseReport(it);
@@ -1873,7 +1909,6 @@ static void report_usergroup_info(char *name, int flags)
                "space used: %llu bytes (%s)\n",
                total_count, total_size, strsz, total_used, strus);
     }
-
 }
 
 static void report_topdirs(unsigned int count, int flags)
@@ -2167,7 +2202,7 @@ static void report_topuser(unsigned int count, int flags)
     unsigned int rank = 1;
     lmgr_filter_t filter;
     filter_value_t fv;
-    bool is_filter = false;
+    bool is_filter_init = false;
     profile_u prof;
 
 #define TOPUSERCOUNT 7
@@ -2204,6 +2239,24 @@ static void report_topuser(unsigned int count, int flags)
         user_info[6].sort_flag = REVERSE(flags) ? SORT_ASC : SORT_DESC;
     }
 
+    if (!SORT_BY_COUNT(flags)) {
+        /* Because we consider that only relevant files should be displayed
+         * for size-based reports (i.e. not links or directories)
+         * we apply a filter to only select files.
+         * Note that this behaviour can be confusing, regarding how we want to
+         * sort, the filecount will be different.*/
+        lmgr_simple_filter_init(&filter);
+
+        fv.value.val_str = STR_TYPE_FILE;
+        lmgr_simple_filter_add(&filter, ATTR_INDEX_type, EQUAL, fv, 0);
+        is_filter_init = true;
+    }
+
+    if (mk_global_filters(&filter, !NOHEADER(flags), &is_filter_init) != 0) {
+        DisplayLog(LVL_CRIT, REPORT_TAG, "ERROR: Failed to build filter");
+        return;
+    }
+
     if (count_min) {
         user_info[3].filter = true;
         user_info[3].filter_compar = MORETHAN;
@@ -2216,21 +2269,10 @@ static void report_topuser(unsigned int count, int flags)
     opt.allow_no_attr = 0;
     opt.force_no_acct = FORCE_NO_ACCT(flags);
 
-    /* select only files */
-    lmgr_simple_filter_init(&filter);
-
-    fv.value.val_str = STR_TYPE_FILE;
-    lmgr_simple_filter_add(&filter, ATTR_INDEX_type, EQUAL, fv, 0);
-    is_filter = true;
-
-    if (mk_global_filters(&filter, !NOHEADER(flags), &is_filter) != 0) {
-        DisplayLog(LVL_CRIT, REPORT_TAG, "ERROR: Failed to build filter");
-        return;
-    }
-
-    /* is a filter specified? */
     it = ListMgr_Report(&lmgr, user_info, TOPUSERCOUNT,
-                        SPROF(flags) ? &size_profile : NULL, &filter, &opt);
+                        SPROF(flags) ? &size_profile : NULL,
+                        is_filter_init ? &filter : NULL,
+                        &opt);
     if (it == NULL) {
         DisplayLog(LVL_CRIT, REPORT_TAG,
                    "ERROR: Could not retrieve top space consumers from database.");
@@ -2334,10 +2376,10 @@ static void report_deferred_rm(int flags)
     }
 }
 
-static void report_class_info(int flags)
+static void report_groupby(int attr_index, int flags)
 {
-#define CLASSINFO_FIELDS 7
-    db_value_t result[CLASSINFO_FIELDS];
+#define GROUPBY_FIELDS 7
+    db_value_t result[GROUPBY_FIELDS];
 
     struct lmgr_report_t *it;
     lmgr_filter_t filter;
@@ -2351,13 +2393,13 @@ static void report_class_info(int flags)
     total_size = total_count = total_used = 0;
 
     /* To be retrieved for each group:
-     * - class names and status
+     * - attribute value
      * - NB entries
      * - SUM(blocks)
      * - MIN/MAX/AVG file size
      */
-    report_field_descr_t class_info[CLASSINFO_FIELDS] = {
-        {ATTR_INDEX_fileclass, REPORT_GROUP_BY, SORT_ASC, false, 0, FV_NULL},
+    report_field_descr_t info[GROUPBY_FIELDS] = {
+        {attr_index, REPORT_GROUP_BY, SORT_ASC, false, 0, FV_NULL},
         {ATTR_INDEX_COUNT, REPORT_COUNT, SORT_NONE, false, 0, FV_NULL},
         {ATTR_INDEX_size, REPORT_SUM, SORT_NONE, false, 0, FV_NULL},
         {ATTR_INDEX_blocks, REPORT_SUM, SORT_NONE, false, 0, FV_NULL},
@@ -2372,8 +2414,8 @@ static void report_class_info(int flags)
         return;
     }
 
-    result_count = CLASSINFO_FIELDS;
-    it = ListMgr_Report(&lmgr, class_info, CLASSINFO_FIELDS,
+    result_count = GROUPBY_FIELDS;
+    it = ListMgr_Report(&lmgr, info, GROUPBY_FIELDS,
                         SPROF(flags) ? &size_profile : NULL,
                         is_filter ? &filter : NULL, NULL);
 
@@ -2383,15 +2425,14 @@ static void report_class_info(int flags)
         return;
     }
 
-    /* a single class column (release), can print as is */
     header = !NOHEADER(flags);
 
-    result_count = CLASSINFO_FIELDS;
+    result_count = GROUPBY_FIELDS;
     while ((rc =
             ListMgr_GetNextReportItem(it, result, &result_count,
                                       SPROF(flags) ? &prof : NULL))
            == DB_SUCCESS) {
-        display_report(class_info, result_count, result, result_count,
+        display_report(info, result_count, result, result_count,
                        SPROF(flags) ? &size_profile : NULL,
                        SPROF(flags) ? &prof : NULL, CSV(flags), header, 0);
         header = false; /* display header once */
@@ -2399,7 +2440,7 @@ static void report_class_info(int flags)
         total_count += result[1].value_u.val_biguint;
         total_size += result[2].value_u.val_biguint;
         total_used += result[3].value_u.val_biguint * DEV_BSIZE;
-        result_count = CLASSINFO_FIELDS;
+        result_count = GROUPBY_FIELDS;
     }
 
     ListMgr_CloseReport(it);
@@ -2621,7 +2662,9 @@ int main(int argc, char **argv)
     bool group_info = false;
     char group_name[256] = "";
 
-    bool class_info = false;
+    bool project_info = false; /* use projid */
+
+    bool class_info = false; /* use class filter */
 
     int topdirs = 0;
     int topsize = 0;
@@ -2689,8 +2732,16 @@ int main(int argc, char **argv)
                 rh_strncpy(class_filter, optarg, 1024);
             break;
 
-        case OPT_CLASS_INFO:
+        case 'p':
+            if (!optarg) {
+                fprintf(stderr,
+                        "Missing mandatory argument <class> for --filter-project\n");
+                exit(1);
+            }
+            projid = atoi(optarg);
+            break;
 
+        case OPT_CLASS_INFO:
             if (class_info)
                 fprintf(stderr,
                         "WARNING: --class-info parameter already specified on command line.\n");
@@ -2701,6 +2752,20 @@ int main(int argc, char **argv)
                     fprintf(stderr,
                             "WARNING: --class-info conflicts with --filter-class parameter. overriding filter.\n");
                 rh_strncpy(class_filter, optarg, 1024);
+            }
+            break;
+
+        case OPT_PROJECT_INFO:
+            if (project_info)
+                fprintf(stderr,
+                        "WARNING: --project-info parameter already specified on command line.\n");
+
+            project_info = true;
+            if (optarg) {
+                if (projid != 0)
+                    fprintf(stderr,
+                            "WARNING: --project-info conflicts with --filter-project parameter. overriding filter.\n");
+                projid = atoi(optarg);
             }
             break;
 
@@ -2812,16 +2877,6 @@ int main(int argc, char **argv)
                 topsize = DEFAULT_TOP_SIZE;
             break;
 
-        case 'p':
-            fprintf(stderr,
-                    "ERROR: --top-purge report is deprecated. You can use --oldest-files instead.\n");
-            return EINVAL;
-
-        case OPT_TOPRMDIR:
-            fprintf(stderr,
-                    "ERROR: --top-rmdir report is deprecated. You can use --oldest-empty-dirs instead.\n");
-            return EINVAL;
-
         case 'o':
             if (optarg) {
                 old_files = str2int(optarg);
@@ -2922,6 +2977,9 @@ int main(int argc, char **argv)
         case 'S':
             flags |= OPT_FLAG_SPLITUSERGROUP;
             break;
+        case 'J':
+            flags |= OPT_FLAG_SPLITUSERPROJ;
+            break;
         case OPT_BY_COUNT:
             flags |= OPT_FLAG_BY_COUNT;
             break;
@@ -2967,7 +3025,7 @@ int main(int argc, char **argv)
 
     if (!activity && !fs_info && !user_info && !group_info
         && !topsize && !topuser && !dump_all && !dump_user
-        && !dump_group && !class_info && !entry_info
+        && !dump_group && !class_info && !entry_info && !project_info
         && (status_name == NULL) && (status_info_name == NULL)
         && !topdirs && !deferred_rm && !old_dirs && !old_files
 #ifdef _LUSTRE
@@ -3056,7 +3114,10 @@ int main(int argc, char **argv)
                               flags | OPT_FLAG_GROUP);
 
     if (class_info)
-        report_class_info(flags);
+        report_groupby(ATTR_INDEX_fileclass, flags);
+
+    if (project_info)
+        report_groupby(ATTR_INDEX_projid, flags);
 
     if (topdirs)
         report_topdirs(topdirs, flags);

@@ -45,6 +45,7 @@
 #define TAG_MDSSTAT     "mds_stat"
 #define TAG_FIDPATH     "FidPath"
 #define TAG_LLAPI       "llapi"
+#define TAG_PROJID      "projid"
 
 #if HAVE_LLAPI_LOG_CALLBACKS
 /**
@@ -753,6 +754,8 @@ int Get_OST_usage(const char *fs_path, unsigned int ost_index,
     ost_statfs->f_blocks = stat_buf.os_blocks;
     ost_statfs->f_bfree = stat_buf.os_bfree;
     ost_statfs->f_bavail = stat_buf.os_bavail;
+    ost_statfs->f_ffree = stat_buf.os_ffree;
+    ost_statfs->f_files = stat_buf.os_files;
 
     return 0;
 }
@@ -840,10 +843,26 @@ int Get_pool_usage(const char *poolname, struct statfs *pool_statfs)
         pool_statfs->f_bfree += ost_statfs.f_bfree;
         pool_statfs->f_bavail += ost_statfs.f_bavail;
         pool_statfs->f_bsize = ost_statfs.f_bsize;
+        pool_statfs->f_ffree += ost_statfs.f_ffree;
+        pool_statfs->f_files += ost_statfs.f_files;
     }
 
     return 0;
 }
+#endif
+
+
+/* A new LL_IOC_MDC_GETINFO has been defined since Lustre 2.12.4,
+ * but it doesn't return a struct stat.
+ * Use the old (compatible) ioctl() instead.
+ * In Lustre 2.15, IOC_MDC_GETFILEINFO_V1 is already defined.
+ */
+#ifndef IOC_MDC_GETFILEINFO_V1
+#   ifdef IOC_MDC_GETFILEINFO_OLD
+#       define IOC_MDC_GETFILEINFO_V1   IOC_MDC_GETFILEINFO_OLD
+#   else
+#       define IOC_MDC_GETFILEINFO_V1   IOC_MDC_GETFILEINFO
+#   endif
 #endif
 
 
@@ -904,7 +923,7 @@ int lustre_mds_stat(const char *fullpath, int parentfd, struct stat *inode)
 
     default:
         DisplayLog(LVL_CRIT, TAG_MDSSTAT,
-                   "Error: %s: IOC_MDC_GETFILEINFO failed for %s: rc=%d, errno=%d",
+                   "Error: %s: IOC_MDC_GETFILEINFO_V1 failed for %s: rc=%d, errno=%d",
                    __func__, fullpath, rc, errno);
     }
     return rc;
@@ -968,7 +987,7 @@ int lustre_mds_stat_by_fid(const entry_id_t *p_id, struct stat *inode)
             return -ENOENT;
         } else {
             DisplayLog(LVL_CRIT, TAG_MDSSTAT,
-                       "Error: %s: IOC_MDC_GETFILEINFO failed for %s",
+                       "Error: %s: IOC_MDC_GETFILEINFO_V1 failed for %s",
                        __func__, filename);
             return -errno;
         }
@@ -1133,3 +1152,51 @@ ssize_t BuildLovEA(const entry_id_t *p_id, const attr_set_t *p_attrs,
     }
 }
 #endif
+
+/**
+ * Retrieve fsxattr.
+ * From lustre/utils/lfs_project.c
+ *
+ * \return 0 on success, -errno on error.
+ */
+static int project_get_xattr(const char *pathname, struct fsxattr *fsx)
+{
+        int ret;
+        int fd;
+        int rc;
+
+        fd = open(pathname, O_RDONLY | O_NOCTTY | O_NDELAY);
+        if (fd < 0) {
+            rc = -errno;
+            DisplayLog(LVL_CRIT, TAG_PROJID,
+                       "Error: %s: failed to open '%s': %s",
+                        __func__, pathname, strerror(-rc));
+            return rc;
+        }
+
+        ret = ioctl(fd, FS_IOC_FSGETXATTR, fsx);
+        if (ret) {
+            rc = -errno;
+            DisplayLog(LVL_CRIT, TAG_PROJID,
+                       "Error: %s: failed to get xattr for '%s': %s",
+                        __func__, pathname, strerror(-rc));
+            goto out_close;
+        }
+        rc = 0;
+
+out_close:
+        close(fd);
+        return rc;
+}
+
+int lustre_project_get_id(const char *pathname)
+{
+        struct fsxattr fsx;
+        int rc;
+
+        rc = project_get_xattr(pathname, &fsx);
+        if (rc < 0)
+            return rc;
+
+        return fsx.fsx_projid;
+}
