@@ -72,21 +72,30 @@ jobs:
           # Lustre comes from source, not from an RPM: skip the lustre-client (Build)Requires.
           lversion=$(echo "${LUSTRE_REF#v}" | tr '_' '.' | cut -d. -f1-2)
           ./autogen.sh
-          # Lustre flavour (prefix /usr), with the common packages (adm, webgui, tests).
+
+          # Lustre flavour (prefix /usr)
           ./configure --enable-lustre=yes
-          make rpms RPMBUILD_EXTRA="--without lustre_deps --define 'lversion $lversion'"
+          make rpms rpm_dir="$PWD/build-lustre" \
+            RPMBUILD_EXTRA="--without lustre_deps --define 'lversion $lversion'"
           make distclean
-          # POSIX flavour (prefix /usr/local) so both can be installed on the same host.
-          ./configure --prefix=/usr/local --disable-lustre --disable-common-rpms
-          make rpms
-          find rpms -name '*.rpm'
-          (cd rpms && find RPMS SRPMS -name '*.rpm' -exec sha256sum {} + > ../SHA256SUMS)
+
+          # POSIX flavour (prefix /usr/local) so both can be installed on the same host
+          ./configure --prefix=/usr/local --disable-lustre
+          make rpms rpm_dir="$PWD/build-posix"
+
+          # One folder per flavour: the common packages (adm, webgui, tests) have the same file names in both
+          mkdir RPMS_LUSTRE_USR RPMS_POSIX_USR_LOCAL
+          cp build-lustre/RPMS/*/*.rpm build-lustre/SRPMS/*.rpm RPMS_LUSTRE_USR/
+          cp build-posix/RPMS/*/*.rpm build-posix/SRPMS/*.rpm RPMS_POSIX_USR_LOCAL/
+          find RPMS_LUSTRE_USR RPMS_POSIX_USR_LOCAL -name '*.rpm' -exec sha256sum {} + > SHA256SUMS
+          cat SHA256SUMS
+
       - uses: actions/upload-artifact@v7
         with:
           name: robinhood-rpms-el9
           path: |
-            rpms/RPMS/**/*.rpm
-            rpms/SRPMS/*.rpm
+            RPMS_LUSTRE_USR/*.rpm
+            RPMS_POSIX_USR_LOCAL/*.rpm
             SHA256SUMS
 
   release:
@@ -100,10 +109,16 @@ jobs:
         with:
           name: robinhood-rpms-el9
 
+      # Release assets need unique names, so publish one archive per flavour.
+      - name: Archive RPM folders
+        run: |
+          tar -czf robinhood-rpms-lustre-usr-el9.tar.gz RPMS_LUSTRE_USR
+          tar -czf robinhood-rpms-posix-usr-local-el9.tar.gz RPMS_POSIX_USR_LOCAL
+
       - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
-            rpms/RPMS/**/*.rpm
-            rpms/SRPMS/*.rpm
+            robinhood-rpms-lustre-usr-el9.tar.gz
+            robinhood-rpms-posix-usr-local-el9.tar.gz
             SHA256SUMS

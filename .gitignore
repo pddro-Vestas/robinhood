@@ -43,6 +43,10 @@ cscope.*
 /robinhood-*.tar.gz
 /robinhood.spec
 /rpms/
+/build-lustre/
+/build-posix/
+/RPMS_LUSTRE_USR/
+/RPMS_POSIX_USR_LOCAL/
 /scripts/Makefile
 /scripts/robinhood.init
 /scripts/robinhood.init.sles
