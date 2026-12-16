@@ -42,6 +42,7 @@ typedef enum {
 #ifdef _LUSTRE
     TGT_OST,    /* apply policies to the specified OST */
     TGT_POOL,   /* apply policies to the specified pool of OSTs */
+    TGT_PROJID, /* apply policies to the specified project id */
 #endif
     TGT_USER,   /* apply policies to the specified user */
     TGT_GROUP,  /* apply policies to the specified group */
@@ -56,9 +57,11 @@ typedef enum {
  */
 
 typedef enum {
-    PCT_THRESHOLD,          /**< threshold is specified as a percentage */
-    VOL_THRESHOLD,          /**< threshold is specified as a (used) size (in Bytes) */
-    COUNT_THRESHOLD         /**< threshold is specified as a number of entries */
+    PCT_THRESHOLD,    /**< threshold is specified as a percentage */
+    VOL_THRESHOLD,    /**< threshold is specified as a (used) size (in Bytes) */
+    COUNT_THRESHOLD,  /**< threshold is specified as a number of entries */
+    CNTPCT_THRESHOLD  /**< threshold is specified as a percentage of
+                           the number of available inodes */
 } trigger_value_type_t;
 
 typedef union {
@@ -80,18 +83,12 @@ typedef struct trigger_item_t {
     ull_t               max_action_vol;
 
     trigger_value_type_t hw_type;
+    /* volume, percent, or count */
     threshold_u         hw_u;
 
-#define hw_volume       hw_u.volume
-#define hw_percent      hw_u.percent
-#define hw_count        hw_u.count
-
     trigger_value_type_t lw_type;
+    /* volume, percent, or count */
     threshold_u         lw_u;
-
-#define lw_volume       lw_u.volume
-#define lw_percent      lw_u.percent
-#define lw_count        lw_u.count
 
     /* min time to wait between 2 trigger applications */
     time_t              post_trigger_wait;
@@ -123,6 +120,8 @@ static inline char *trigger2str(const trigger_item_t *trig)
         return "ost_usage";
     case TGT_POOL:
         return "pool_usage";
+    case TGT_PROJID:
+        return "projid_usage";
 #endif
     case TGT_USER:
         return "user_usage";
@@ -308,8 +307,8 @@ typedef struct trigger_status__ {
 
     /* its usage, the last time it was checked for OST and global FS triggers */
     double              last_usage;
-    /* for inode based thresholds */
-    ull_t               last_count;
+    /* for inode based thresholds there is also percentage */
+    double              last_count;
 } trigger_info_t;
 
 /* policy runtime information */

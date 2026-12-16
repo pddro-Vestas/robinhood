@@ -6,6 +6,10 @@
 #default OFF
 %bcond_with lustre
 
+# default ON: require the Lustre client package (lpackage/lversion).
+# Use --without lustre_deps when Lustre was not installed from an RPM (e.g. built from source).
+%bcond_without lustre_deps
+
 %if %{with lustre}
 	%global lswitch --enable-lustre
 	# default ON
@@ -83,10 +87,12 @@ BuildRequires: systemd
 %endif
 %endif
 %if %{with lustre}
-#%if %{defined lversion}
-#BuildRequires: %{lpackage} >= %{lversion}
-#%else
-#BuildRequires: %{lpackage}
+%if %{with lustre_deps}
+%if %{defined lversion}
+BuildRequires: %{lpackage} >= %{lversion}
+%else
+BuildRequires: %{lpackage}
+%endif
 %endif
 %endif
 %if %{with mysql}
@@ -113,20 +119,18 @@ With support for: %{?with_lustre:Lustre} %{?with_backup:Backup} %{?with_shook:sh
 
 Summary: Robinhood Policy Engine for Lustre filesystems
 Group: Applications/System
-#%if %{defined lversion}
-#Requires: %{lpackage} >= %{lversion}
-#%else
-#Requires: %{lpackage}
-#%endif
-#Conflicts: robinhood-posix
+%if %{with lustre_deps}
+%if %{defined lversion}
+Requires: %{lpackage} >= %{lversion}
+%else
+Requires: %{lpackage}
+%endif
+%endif
+# No Conflicts with robinhood-posix: unit files are named per flavour (see fsname)
 Provides: robinhood = %{version}-%{release}
 Obsoletes: robinhood-tmpfs < 3.0, robinhood-tmpfs-lustre < 3.0
 Obsoletes: robinhood-backup < 3.0, robinhood-lhsm < 3.0
-%if ( 0%{?rhel} >= 9 )
-Requires: s-nail
-%else
-Requires: mailx
-%endif
+Requires: /usr/bin/mailx
 %if %{with jemalloc}
 Requires: jemalloc
 %endif
@@ -144,14 +148,10 @@ Policy engine for Lustre filesystems.
 
 Summary: Robinhood Policy engine for POSIX filesystems
 Group: Applications/System
-#Conflicts: robinhood-lustre
+# No Conflicts with robinhood-lustre: unit files are named per flavour (see fsname)
 Provides: robinhood = %{version}-%{release}
 Obsoletes: robinhood-tmpfs < 3.0, robinhood-tmpfs-posix < 3.0
-%if ( 0%{?rhel} >= 9 )
-Requires: s-nail
-%else
-Requires: mailx
-%endif
+Requires: /usr/bin/mailx
 %if %{with jemalloc}
 Requires: jemalloc
 %endif
@@ -167,7 +167,6 @@ Policy engine for POSIX filesystems.
 %package adm
 Summary: admin/config helper for Robinhood PolicyEngine
 Group: Applications/System
-Release: @RELEASE@
 
 %description adm
 This RPM provides an admin/config helper for Robinhood PolicyEngine (command rbh-config).
@@ -176,8 +175,12 @@ This RPM provides an admin/config helper for Robinhood PolicyEngine (command rbh
 %package webgui
 Summary: Web interface to vizualize filesystems stats
 Group: Applications/System
-Release: @RELEASE@
-Requires: php, php-mysqlnd, php-xml, php-pdo, php-gd, php-json
+Requires: php, php-pdo, php-xml, php-gd, php-json
+%if 0%{?rhel} <= 7
+Requires: php-mysql
+%else
+Requires: php-mysqlnd
+%endif
 
 %description webgui
 Web interface to vizualize filesystems stats.
@@ -199,7 +202,6 @@ Group: Applications/System
 Requires: robinhood robinhood-adm bc strace
 # mariadb or mysql
 Requires: /usr/bin/mysql
-Release: @RELEASE@
 
 %description tests
 Lustre and Posix tests for Robinhood.
@@ -240,17 +242,10 @@ make %{?_smp_mflags}
 rm -rf $RPM_BUILD_ROOT
 mkdir -p $RPM_BUILD_ROOT
 make install DESTDIR=$RPM_BUILD_ROOT
-mkdir -p $RPM_BUILD_ROOT/%{_sysconfdir}/robinhood.d/templates
-mkdir -p $RPM_BUILD_ROOT/%{_sysconfdir}/robinhood.d/includes
-mkdir -p $RPM_BUILD_ROOT/%{_sysconfdir}/ld.so.conf.d
 
-install -m 644 doc/templates/includes/*.inc $RPM_BUILD_ROOT/%{_sysconfdir}/robinhood.d/includes/
-install -m 644 doc/templates/*.conf $RPM_BUILD_ROOT/%{_sysconfdir}/robinhood.d/templates/
 
-mkdir $RPM_BUILD_ROOT/%{_sysconfdir}/sysconfig
+mkdir -p $RPM_BUILD_ROOT/%{_sysconfdir}/sysconfig
 install -m 644 scripts/sysconfig_robinhood $RPM_BUILD_ROOT/%{_sysconfdir}/sysconfig/robinhood
-
-install -m 644 scripts/ld.so.robinhood.conf $RPM_BUILD_ROOT/%{_sysconfdir}/ld.so.conf.d/robinhood.conf
 
 %if %{with common_rpms}
 mkdir -p $RPM_BUILD_ROOT/%{installdir_www}/robinhood
@@ -353,8 +348,6 @@ fi
 %if %{with_systemd}
 %if %{defined suse_version}
 %service_del_postun robinhood%{fsname}.service robinhood%{fsname}@.service
-%else
-%systemd_postun robinhood%{fsname}.service robinhood%{fsname}@.service
 %endif
 %endif
 
@@ -470,6 +463,19 @@ rm -rf $RPM_BUILD_ROOT
 %endif
 
 %changelog
+
+* Mon Nov 24 2025 Sebastien Gougeaud <sebastien.gougeaud@cea.fr> 3.2.0-3
+- Fix report issue when using `-S` with group report
+- Make also install configuration and template files
+
+* Wed Nov 20 2024 Thomas Leibovici <thomas.leibovici@cea.fr> 3.2.0-2
+- Fix packaging error for WebUI on EL7
+
+* Wed Nov 20 2024 Thomas Leibovici <thomas.leibovici@cea.fr> 3.2.0-1
+- Robinhood 3.2.0
+
+* Mon Sep 05 2022 Thomas Leibovici <thomas.leibovici@cea.fr> 3.1.8-1
+- Robinhood 3.1.8
 
 * Tue Mar 09 2021 Thomas Leibovici <thomas.leibovici@cea.fr> 3.1.7-1
 - Robinhood 3.1.7

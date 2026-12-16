@@ -243,7 +243,7 @@ static int build_action_params(entry_context_t *ectx)
 }
 
 /** Execute a policy action. */
-static int policy_action(entry_context_t *ectx)
+static int policy_action(entry_context_t *ectx, match_source_t check_method)
 {
     int rc = 0;
     policy_info_t         *pol = ectx->policy;
@@ -251,8 +251,11 @@ static int policy_action(entry_context_t *ectx)
     sm_instance_t         *smi = pol->descr->status_mgr;
     const policy_action_t *actionp = NULL;
 
-    /* by default, update entry after running policy action */
-    ectx->after_action = PA_UPDATE;
+    /* if attrs has not been refreshed, skip the db update by default */
+    if (check_method == MS_NONE || check_method == MS_CACHE_ONLY)
+        ectx->after_action = PA_NONE;
+    else
+        ectx->after_action = PA_UPDATE;
 
     /* Get the action from policy rule, if defined.
      * Else, get the default action for the policy. */
@@ -337,9 +340,6 @@ static int policy_action(entry_context_t *ectx)
                     g_strfreev(cmd);
                     /* @TODO handle other hardlinks to the same entry */
                 }
-
-                /* external commands can't set 'after': default to update */
-                ectx->after_action = PA_UPDATE;
 
                 break;
             }
@@ -1406,6 +1406,18 @@ static int set_target_filter(const policy_info_t *pol,
                                       WILDCARDS_IN(fval.value.
                                                    val_str) ? LIKE : EQUAL,
                                       fval, 0);
+
+    case TGT_PROJID:    /* apply policies to the specified projid */
+        DisplayLog(LVL_MAJOR, tag(pol),
+                   "Starting policy run on project #%u files",
+                   p_param->optarg_u.index);
+
+        attr_mask->std |= ATTR_MASK_projid;
+
+        /* retrieve files for this projid */
+        fval.value.val_uint = p_param->optarg_u.index;
+        return lmgr_simple_filter_add(filter, ATTR_INDEX_projid, EQUAL,
+                                      fval, 0);
 #endif
 
     case TGT_USER: /* apply policies to the specified user */
@@ -1531,6 +1543,22 @@ static inline int iter_next(struct policy_iter *it, entry_id_t *p_id,
     return DB_INVALID_ARG;
 }
 
+static inline int iter_cursor(struct policy_iter *it, entry_id_t *p_id)
+{
+    if (it->it_type != IT_LIST)
+        return DB_NOT_SUPPORTED;
+
+    return ListMgr_GetIteratorCursor(it->it.std_iter, p_id);
+}
+
+static inline unsigned int iter_result_count(struct policy_iter *it)
+{
+    if (it->it_type != IT_LIST)
+        return 0;
+
+    return ListMgr_GetIteratorResultCount(it->it.std_iter);
+}
+
 static inline void iter_close(struct policy_iter *it)
 {
     switch (it->it_type) {
@@ -1593,7 +1621,7 @@ static pass_status_e fill_workers_queue(policy_info_t *pol,
                                         const policy_param_t *p_param,
                                         lmgr_t *lmgr,
                                         struct policy_iter *it,
-                                        const lmgr_iter_opt_t *req_opt,
+                                        lmgr_iter_opt_t *req_opt,
                                         const lmgr_sort_type_t *sort_type,
                                         lmgr_filter_t *filter,
                                         attr_mask_t attr_mask,
@@ -1641,15 +1669,47 @@ static pass_status_e fill_workers_queue(policy_info_t *pol,
             st = pol->aborted ? PASS_ABORTED : PASS_EOL;
             break;
         } else if (rc == DB_END_OF_LIST) {
+            unsigned int selected_count = *db_current_list_count;
+            entry_id_t cursor_id;
+            bool cursor_is_set = false;
+
+            if (it->it_type == IT_LIST)
+                selected_count = iter_result_count(it);
+
+            rc = iter_cursor(it, &cursor_id);
+            switch (rc) {
+            case DB_SUCCESS:
+                cursor_is_set = true;
+                break;
+            case DB_NOT_SUPPORTED:
+                /* This iterator uses the legacy continuation path. */
+                break;
+            case DB_NOT_EXISTS:
+                if (selected_count == 0)
+                    break;
+                DisplayLog(LVL_CRIT, tag(pol), "Could not retrieve "
+                           "primary-key cursor after %u selected entries",
+                           selected_count);
+                return PASS_ERROR;
+            case DB_INVALID_ARG:
+                DisplayLog(LVL_CRIT, tag(pol), "Invalid argument while "
+                           "retrieving primary-key cursor");
+                return PASS_ERROR;
+            default:
+                DisplayLog(LVL_CRIT, tag(pol), "Unexpected error %d while "
+                           "retrieving primary-key cursor", rc);
+                return PASS_ERROR;
+            }
+
             *db_total_list_count += *db_current_list_count;
 
             if (/* no entries returned => END OF LIST */
-                (*db_current_list_count == 0)
+                (selected_count == 0)
                 /* if limit = inifinite => END OF LIST */
                 || (req_opt->list_count_max == 0)
                 /* if returned count < limit => END OF LIST */
                 || ((req_opt->list_count_max > 0) &&
-                    (*db_current_list_count < req_opt->list_count_max))) {
+                    (selected_count < req_opt->list_count_max))) {
                 DisplayLog(LVL_FULL, tag(pol), "End of list "
                            "(%u entries returned)", *db_total_list_count);
                 st = PASS_EOL;
@@ -1676,6 +1736,10 @@ static pass_status_e fill_workers_queue(policy_info_t *pol,
                              status_tab_after, false);
 
             /* perform a new request with next entries */
+
+            req_opt->cursor_is_set = cursor_is_set;
+            if (cursor_is_set)
+                req_opt->cursor_id = cursor_id;
 
             /* /!\ if there is already a filter on <sort_attr> or md_update
              * only replace it, do not add a new filter.
@@ -1717,10 +1781,18 @@ static pass_status_e fill_workers_queue(policy_info_t *pol,
                            sort_char, *last_sort_time,
                            pol->progress.policy_start);
             } else {
-                DisplayLog(LVL_DEBUG, tag(pol),
-                           "Performing new request with a limit of %u entries"
-                           " and md_update < %ld ", req_opt->list_count_max,
-                           pol->progress.policy_start);
+                if (cursor_is_set)
+                    DisplayLog(LVL_DEBUG, tag(pol),
+                               "Performing new request with a limit of %u "
+                               "entries, id > " DFID " and md_update < %ld ",
+                               req_opt->list_count_max, PFID(&cursor_id),
+                               pol->progress.policy_start);
+                else
+                    DisplayLog(LVL_DEBUG, tag(pol),
+                               "Performing new request with a limit of %u "
+                               "entries and md_update < %ld ",
+                               req_opt->list_count_max,
+                               pol->progress.policy_start);
             }
 
             *db_current_list_count = 0;
@@ -2292,6 +2364,25 @@ static int check_entry(const policy_info_t *policy, lmgr_t *lmgr,
         /* convert posix attributes to attr structure */
         stat2rbh_attrs(&entry_md, new_attr_set, true);
         updated = true;
+
+#ifdef _LUSTRE
+        if (global_config.lustre_projid) {
+            /* Lustre project id */
+            DisplayLog(LVL_FULL, tag(policy), "Updating lustre projid of "DFID,
+                       PFID(&p_item->entry_id));
+            rc = lustre_project_get_id(stat_path);
+            if (rc < 0)  {
+                DisplayLog(LVL_MAJOR, tag(policy),
+                           "Failed to get lustre projid for %s: error %d",
+                           stat_path, rc);
+            } else {
+                DisplayLog(LVL_FULL, tag(policy), "Updating projid of "DFID": projid=%u",
+                           PFID(&p_item->entry_id), rc);
+                ATTR_MASK_SET(new_attr_set, projid);
+                ATTR(new_attr_set, projid) = rc;
+            }
+        }
+#endif
     }
 
     /* get fullpath or name, if they are needed to apply the policy */
@@ -2851,7 +2942,7 @@ static void run_sched_cb(void *udata, sched_status_e st)
                 free_entry_context(ectx);
                 return;
             }
-            rc = policy_action(ectx);
+            rc = policy_action(ectx, pol->config->post_sched_match);
             action_fini(rc, sched_db_conn, ectx);
             return;
         }
@@ -2999,7 +3090,7 @@ static void process_entry(policy_info_t *pol, lmgr_t *lmgr,
     if (pol->config->sched_count == 0) {
 
         /* apply action to the entry! */
-        rc = policy_action(ectx);
+        rc = policy_action(ectx, check_method);
 
         action_fini(rc, lmgr, ectx);
         return;

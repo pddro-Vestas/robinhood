@@ -4,8 +4,8 @@
 
 AC_PREREQ(2.59)
 
-AC_INIT( [robinhood], [3.1.7], [robinhood-support@lists.sourceforge.net])
-RELEASE="1"
+AC_INIT( [robinhood], [3.2.0], [robinhood-support@lists.sourceforge.net])
+RELEASE="3"
 
 AC_DEFINE_UNQUOTED(RELEASE, "$RELEASE", [release info])
 AC_SUBST(RELEASE)
@@ -36,6 +36,8 @@ AC_CONFIG_FILES([Makefile
          src/robinhood/Makefile
          src/tools/Makefile
          src/tests/Makefile
+         doc/Makefile
+         doc/templates/Makefile
          scripts/Makefile
          scripts/robinhood.init
          scripts/robinhood.init.sles

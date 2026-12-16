@@ -137,6 +137,7 @@ static void append_field(db_conn_t *pconn, GString *str, bool is_first,
 
 static db_type_u default_uid = { .val_str = ACCT_DEFAULT_OWNER };
 static db_type_u default_gid = { .val_str = ACCT_DEFAULT_GROUP };
+static db_type_u default_projid = { .val_uint = ACCT_DEFAULT_PROJID };
 static db_type_u default_type = { .val_str = "file" };
 static db_type_u default_status = { .val_str = "" };
 static db_type_u default_zero = { 0 };
@@ -186,6 +187,8 @@ static const db_type_u *default_field_value(int attr_index)
         return &default_uid;
     case ATTR_INDEX_gid:
         return &default_gid;
+    case ATTR_INDEX_projid:
+        return &default_projid;
     default:
         if (is_status_field(attr_index)) {
             return &default_status;
@@ -2150,7 +2153,7 @@ static int create_table_softrm(db_conn_t *pconn, bool *affects_trig)
 #define VERSION_VAR_TRIG    "VersionTriggerSet"
 
 #define FUNCTIONSET_VERSION    "1.6"
-#define TRIGGERSET_VERSION     "1.5"
+#define TRIGGERSET_VERSION     "1.6"
 
 static int check_functions_version(db_conn_t *conn)
 {
@@ -2475,12 +2478,12 @@ static int create_trig_acct_update(db_conn_t *pconn, bool *affects_trig)
         if (is_acct_field(i)) {
             if (!is_first_field)
                 g_string_append_printf(request,
-                                       ",%s=%s+CAST(NEW.%s as SIGNED)-CAST(OLD.%s as SIGNED)",
+                                       ",%s=CAST(%s as SIGNED)+CAST(NEW.%s as SIGNED)-CAST(OLD.%s as SIGNED)",
                                        field_name(i), field_name(i),
                                        field_name(i), field_name(i));
             else {
                 g_string_append_printf(request,
-                                       "%s=%s+CAST(NEW.%s as SIGNED)-CAST(OLD.%s as SIGNED)",
+                                       "%s=CAST(%s as SIGNED)+CAST(NEW.%s as SIGNED)-CAST(OLD.%s as SIGNED)",
                                        field_name(i), field_name(i),
                                        field_name(i), field_name(i));
                 is_first_field = false;

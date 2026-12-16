@@ -46,6 +46,7 @@ typedef struct db_config_t {
     char socket[RBH_PATH_MAX];
     char engine[1024];
     char tokudb_compression[50];
+    bool enforce_tls;
 } db_config_t;
 
 #elif defined(_SQLITE)
