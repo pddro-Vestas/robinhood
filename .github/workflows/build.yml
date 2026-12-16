@@ -2,8 +2,9 @@ name: build
 
 on:
   push:
-    branches: ['**']
+    branches: [master]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
     inputs:
       lustre_ref:
@@ -66,28 +67,20 @@ jobs:
           ldconfig
           ls /usr/include/lustre/lustreapi.h /usr/lib64/liblustreapi.so
 
-      - name: Configure and create source tarball
-        run: |
-          ./autogen.sh
-          ./configure --enable-lustre
-          make dist-gzip
-
       - name: Build RPMs
         run: |
           # Lustre comes from source, not from an RPM: skip the lustre-client (Build)Requires.
           lversion=$(echo "${LUSTRE_REF#v}" | tr '_' '.' | cut -d. -f1-2)
-          tarball=$(ls robinhood-*.tar.gz)
-          mkdir -p rpms
-          # Lustre flavour, with the common packages (adm, webgui, tests).
-          rpmbuild -tb --with lustre --without lustre_deps --define "lversion $lversion" \
-            --define "_topdir $PWD/rpms" "$tarball"
-          # POSIX flavour.
-          rpmbuild -tb --without lustre --without common_rpms \
-            --define "_topdir $PWD/rpms" "$tarball"
-          rpmbuild -ts --define "_topdir $PWD/rpms" "$tarball"
+          ./autogen.sh
+          # Lustre flavour (prefix /usr), with the common packages (adm, webgui, tests).
+          ./configure --enable-lustre=yes
+          make rpms RPMBUILD_EXTRA="--without lustre_deps --define 'lversion $lversion'"
+          make distclean
+          # POSIX flavour (prefix /usr/local) so both can be installed on the same host.
+          ./configure --prefix=/usr/local --disable-lustre --disable-common-rpms
+          make rpms
           find rpms -name '*.rpm'
           (cd rpms && find RPMS SRPMS -name '*.rpm' -exec sha256sum {} + > ../SHA256SUMS)
-
       - uses: actions/upload-artifact@v7
         with:
           name: robinhood-rpms-el9
